@@ -1,0 +1,6 @@
+{
+  "name": "DevGuild",
+  "description": "Build Together. Grow Together. A professional developer collaboration, project-building and engineering community platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

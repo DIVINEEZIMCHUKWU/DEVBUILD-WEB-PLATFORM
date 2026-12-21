@@ -1,0 +1,232 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type { AuthenticatedUser } from '../shared/types';
+import { apiFetch } from './api';
+
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { loadOrCreateSupabaseUser } from '../lib/supabaseProfile';
+
+interface PlatformConfig {
+  settings: Record<string, string>;
+  flags: Record<string, boolean>;
+  superAdminExists: boolean;
+  googleOAuthConfigured: boolean;
+  supabaseConfigured?: boolean;
+  policyVersions?: { terms: string; privacy: string; guidelines: string };
+}
+
+interface AuthContextValue {
+  user: AuthenticatedUser | null;
+  loading: boolean;
+  config: PlatformConfig | null;
+  unreadNotifications: number;
+  refreshUser: () => Promise<AuthenticatedUser | null>;
+  refreshConfig: () => Promise<void>;
+  refreshUnreadCount: () => Promise<void>;
+  setUser: React.Dispatch<React.SetStateAction<AuthenticatedUser | null>>;
+  signOut: () => Promise<void>;
+  subscribeWs: (listener: (msg: { event: string; conversationId?: string; data?: unknown }) => void) => () => void;
+  sendWs: (payload: unknown) => void;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<AuthenticatedUser | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [config, setConfig] = useState<PlatformConfig | null>(null);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const wsRef = useRef<WebSocket | null>(null);
+  const listenersRef = useRef<Set<(msg: { event: string; conversationId?: string; data?: unknown }) => void>>(
+    new Set(),
+  );
+
+  const refreshConfig = useCallback(async () => {
+    try {
+      const data = await apiFetch<PlatformConfig>('/api/public/config');
+      setConfig(data);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const refreshUnreadCount = useCallback(async () => {
+    try {
+      const data = await apiFetch<{ unreadCount: number }>('/api/notifications');
+      setUnreadNotifications(data.unreadCount);
+    } catch {
+      setUnreadNotifications(0);
+    }
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    try {
+      // 1. Check active Supabase Auth session first (source of truth when configured)
+      if (isSupabaseConfigured && supabase) {
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        if (!sessionErr && sessionData.session?.user) {
+          const sbUser = await loadOrCreateSupabaseUser(sessionData.session.user);
+          setUser(sbUser);
+          if (sbUser.accountState === 'active') {
+            void refreshUnreadCount();
+          }
+          return sbUser;
+        }
+      }
+
+      // 2. Otherwise check existing server session (e.g. email/password or direct OAuth)
+      const data = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/me');
+      setUser(data.user);
+      if (data.user?.accountState === 'active') {
+        void refreshUnreadCount();
+      }
+      return data.user;
+    } catch {
+      setUser(null);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [refreshUnreadCount]);
+
+  useEffect(() => {
+    void refreshConfig();
+    void refreshUser();
+
+    if (!isSupabaseConfigured || !supabase) return;
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT') {
+        setUser(null);
+        setUnreadNotifications(0);
+        return;
+      }
+      if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
+        void loadOrCreateSupabaseUser(session.user)
+          .then((sbUser) => {
+            setUser(sbUser);
+            setLoading(false);
+          })
+          .catch(() => {
+            setLoading(false);
+          });
+      }
+    });
+
+    return () => {
+      listener.subscription.unsubscribe();
+    };
+  }, [refreshConfig, refreshUser]);
+
+  // Real-time WebSocket connection for active authenticated users
+  useEffect(() => {
+    if (!user || user.accountState !== 'active') {
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      return;
+    }
+
+    let closed = false;
+    let reconnectTimer: number | undefined;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as {
+            event: string;
+            conversationId?: string;
+            data?: unknown;
+          };
+          if (parsed.event === 'notification:new') {
+            setUnreadNotifications((c) => c + 1);
+          }
+          for (const fn of listenersRef.current) {
+            fn(parsed);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = () => {
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 3000);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [user]);
+
+  const signOut = useCallback(async () => {
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // ignore client sign-out error
+      }
+    }
+    try {
+      await apiFetch('/api/auth/sign-out', { method: 'POST' });
+    } catch {
+      // ignore if backend session already cleared
+    }
+    setUser(null);
+    setUnreadNotifications(0);
+  }, []);
+
+  const subscribeWs = useCallback(
+    (listener: (msg: { event: string; conversationId?: string; data?: unknown }) => void) => {
+      listenersRef.current.add(listener);
+      return () => {
+        listenersRef.current.delete(listener);
+      };
+    },
+    [],
+  );
+
+  const sendWs = useCallback((payload: unknown) => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        config,
+        unreadNotifications,
+        refreshUser,
+        refreshConfig,
+        refreshUnreadCount,
+        setUser,
+        signOut,
+        subscribeWs,
+        sendWs,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}

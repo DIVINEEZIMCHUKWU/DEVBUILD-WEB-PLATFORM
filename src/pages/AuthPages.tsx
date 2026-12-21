@@ -1,0 +1,450 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Info } from 'lucide-react';
+import { PublicLayout } from '../components/Layouts';
+import { apiFetch } from '../client/api';
+import { useAuth } from '../client/AuthContext';
+import { ErrorBanner } from '../components/ui';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { loadOrCreateSupabaseUser } from '../lib/supabaseProfile';
+import type { AuthenticatedUser } from '../shared/types';
+
+function mapOAuthError(raw: string | null): string | null {
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower.includes('access_denied')) {
+    return 'Google sign-in was cancelled. You can try again whenever you are ready.';
+  }
+  if (lower.includes('redirect') || lower.includes('callback')) {
+    return 'OAuth callback mismatch. Confirm your Redirect URL is added in Supabase Authentication settings and Google Cloud Console.';
+  }
+  if (lower.includes('provider') && lower.includes('not enabled')) {
+    return 'Google provider is not enabled yet in your Supabase project Authentication → Providers settings.';
+  }
+  if (lower.includes('invalid') && lower.includes('state')) {
+    return 'Sign-in session expired or state validation failed. Please start Google sign-in again.';
+  }
+  return raw;
+}
+
+export function SignInPage() {
+  const { user, config, refreshUser, refreshConfig } = useAuth();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const [mode, setMode] = useState<'signin' | 'register'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [fullName, setFullName] = useState('');
+  const [claimSuperAdmin, setClaimSuperAdmin] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [error, setError] = useState<string | null>(() =>
+    mapOAuthError(params.get('error_description') || params.get('error')),
+  );
+  const [setupNotice, setSetupNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (user) {
+      if (user.accountState === 'active') navigate('/app/dashboard', { replace: true });
+      else if (user.accountState === 'onboarding_incomplete' || user.accountState === 'registered') {
+        navigate('/onboarding', { replace: true });
+      }
+    }
+  }, [user, navigate]);
+
+  const afterAuth = async (authedUser: AuthenticatedUser) => {
+    if (claimSuperAdmin && !config?.superAdminExists) {
+      try {
+        await apiFetch('/api/auth/claim-super-admin', { method: 'POST' });
+        await refreshConfig();
+      } catch {
+        // ignore if already claimed
+      }
+    }
+    await refreshUser();
+    if (authedUser.accountState === 'active') {
+      navigate('/app/dashboard');
+    } else {
+      navigate('/onboarding');
+    }
+  };
+
+  const handleEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSetupNotice(null);
+    setSubmitting(true);
+    try {
+      const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/sign-in';
+      const payload = mode === 'register' ? { email, password, fullName } : { email, password };
+      const res = await apiFetch<{ user: AuthenticatedUser }>(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      await afterAuth(res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleClick = async () => {
+    setError(null);
+    setSetupNotice(null);
+    setGoogleLoading(true);
+
+    try {
+      // 1. Primary path: Supabase Auth Google OAuth
+      if (isSupabaseConfigured && supabase) {
+        const redirectTo = `${window.location.origin}/auth/callback`;
+        const { error: oauthErr } = await supabase.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo,
+            queryParams: {
+              access_type: 'offline',
+              prompt: 'select_account',
+            },
+          },
+        });
+        if (oauthErr) {
+          setError(mapOAuthError(oauthErr.message) || 'Unable to initiate Google sign-in via Supabase.');
+        }
+        return;
+      }
+
+      // 2. Fallback server-side Google OAuth only if explicitly configured with real credentials
+      const data = await apiFetch<{ configured: boolean; url?: string }>('/api/auth/google/url');
+      if (data.configured && data.url) {
+        window.location.href = data.url;
+        return;
+      }
+
+      // 3. Honest configuration notice — never simulate or bypass Google authentication
+      setSetupNotice(
+        'Google OAuth requires live credentials. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY with the Google provider enabled in Supabase (see README.md → Google Authentication Setup).',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start Google sign-in.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const oauthAvailable = isSupabaseConfigured || Boolean(config?.googleOAuthConfigured);
+
+  return (
+    <PublicLayout>
+      <div className="min-h-[calc(100vh-14rem)] flex items-center justify-center px-4 py-12 bg-[#F5F7FA]">
+        <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-2xl p-8 shadow-xs">
+          <div className="text-center">
+            <h1 className="text-2xl font-bold text-[#111318]">
+              {mode === 'signin' ? 'Sign in to DevBuild' : 'Create your DevBuild account'}
+            </h1>
+            <p className="mt-2 text-sm text-[#697386]">
+              {mode === 'signin'
+                ? 'Access your projects, developer network, and workspaces.'
+                : 'Register with Google or email to begin mandatory onboarding.'}
+            </p>
+          </div>
+
+          <div className="mt-6 space-y-3">
+            <ErrorBanner message={error} onDismiss={() => setError(null)} />
+
+            {setupNotice && (
+              <div className="p-3.5 rounded-xl bg-[#1877F2]/6 border border-[#1877F2]/25 text-xs text-[#111318] flex items-start gap-2.5 leading-relaxed">
+                <Info className="w-4 h-4 text-[#1877F2] shrink-0 mt-0.5" />
+                <span>{setupNotice}</span>
+              </div>
+            )}
+
+            {!oauthAvailable && !setupNotice && (
+              <div className="p-3 rounded-xl bg-[#F5F7FA] border border-[#E5E7EB] text-xs text-[#697386] flex items-start gap-2 leading-relaxed">
+                <Info className="w-4 h-4 text-[#F27A21] shrink-0 mt-0.5" />
+                <span>
+                  Supabase Google OAuth credentials are not configured in this environment yet. You can register or sign
+                  in with email below, or follow <strong>Google Authentication Setup</strong> in{' '}
+                  <code className="text-[#111318]">README.md</code>.
+                </span>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleGoogleClick}
+            disabled={googleLoading}
+            className="mt-5 w-full flex items-center justify-center gap-3 px-4 py-2.5 text-sm font-semibold text-[#111318] bg-white border border-[#E5E7EB] hover:bg-[#F5F7FA] disabled:opacity-60 rounded-lg transition-colors"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z"
+              />
+            </svg>
+            <span>{googleLoading ? 'Redirecting to Google...' : 'Continue with Google'}</span>
+          </button>
+
+          <div className="my-6 flex items-center gap-3">
+            <div className="h-px flex-1 bg-[#E5E7EB]" />
+            <span className="text-xs text-[#697386]">or continue with email</span>
+            <div className="h-px flex-1 bg-[#E5E7EB]" />
+          </div>
+
+          <form onSubmit={handleEmailSubmit} className="space-y-4">
+            {mode === 'register' && (
+              <div>
+                <label className="block text-xs font-semibold text-[#111318] mb-1.5">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Your full name"
+                  className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-[#111318] mb-1.5">Email Address</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@domain.com"
+                className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[#111318] mb-1.5">Password</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+              />
+            </div>
+
+            {config && !config.superAdminExists && mode === 'register' && (
+              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#F5F7FA] border border-[#E5E7EB] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={claimSuperAdmin}
+                  onChange={(e) => setClaimSuperAdmin(e.target.checked)}
+                  className="mt-0.5 rounded border-[#E5E7EB] text-[#1877F2]"
+                />
+                <span className="text-xs text-[#111318]">
+                  <strong>First-run setup:</strong> Claim initial Super Administrator role for this platform (locks once
+                  claimed).
+                </span>
+              </label>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-50 rounded-lg transition-colors"
+            >
+              {submitting ? 'Please wait...' : mode === 'signin' ? 'Sign In' : 'Create Account'}
+            </button>
+          </form>
+
+          <div className="mt-6 text-center text-sm text-[#697386]">
+            {mode === 'signin' ? (
+              <>
+                New to DevBuild?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('register');
+                    setError(null);
+                  }}
+                  className="font-semibold text-[#1877F2] hover:underline"
+                >
+                  Create an account
+                </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signin');
+                    setError(null);
+                  }}
+                  className="font-semibold text-[#1877F2] hover:underline"
+                >
+                  Sign in
+                </button>
+              </>
+            )}
+          </div>
+
+          <p className="mt-6 text-center text-xs text-[#697386]">
+            By continuing, you agree to our{' '}
+            <Link to="/terms" className="underline">
+              Terms
+            </Link>{' '}
+            and{' '}
+            <Link to="/privacy" className="underline">
+              Privacy Policy
+            </Link>
+            .
+          </p>
+        </div>
+      </div>
+    </PublicLayout>
+  );
+}
+
+export function OAuthCallbackPage() {
+  const [params] = useSearchParams();
+  const { refreshUser, setUser } = useAuth();
+  const navigate = useNavigate();
+  const processedRef = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState('Completing Google authentication...');
+
+  useEffect(() => {
+    // Prevent duplicate PKCE code exchanges under StrictMode or re-renders
+    if (processedRef.current) return;
+    processedRef.current = true;
+
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const oauthErr =
+      params.get('error_description') ||
+      params.get('error') ||
+      hashParams.get('error_description') ||
+      hashParams.get('error');
+
+    if (oauthErr) {
+      window.history.replaceState({}, document.title, '/auth/callback');
+      setError(mapOAuthError(oauthErr) || 'Google authentication failed.');
+      return;
+    }
+
+    const code = params.get('code');
+    const state = params.get('state');
+    const accessToken = hashParams.get('access_token');
+    const refreshToken = hashParams.get('refresh_token');
+
+    const routeByUserState = (hydrated: AuthenticatedUser) => {
+      if (hydrated.accountState === 'suspended') {
+        setError(
+          'Your DevBuild account is currently suspended. Protected community features are disabled.',
+        );
+        return;
+      }
+      if (hydrated.accountState === 'deactivated') {
+        setError(
+          'Your DevBuild account has been deactivated. Contact platform administrators if you wish to restore access.',
+        );
+        return;
+      }
+      if (hydrated.accountState === 'active') {
+        navigate('/app/dashboard', { replace: true });
+      } else {
+        navigate('/onboarding', { replace: true });
+      }
+    };
+
+    const run = async () => {
+      if (isSupabaseConfigured && supabase) {
+        if (code) {
+          setStatusMessage('Verifying authorization code...');
+          // Immediately clear sensitive code from browser URL before async exchange
+          window.history.replaceState({}, document.title, '/auth/callback');
+          const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+          if (exchangeErr) {
+            setError(mapOAuthError(exchangeErr.message) || 'Failed to exchange authorization code.');
+            return;
+          }
+        } else if (accessToken && refreshToken) {
+          setStatusMessage('Establishing session...');
+          window.history.replaceState({}, document.title, '/auth/callback');
+          const { error: setErr } = await supabase.auth.setSession({
+            access_token: accessToken,
+            refresh_token: refreshToken,
+          });
+          if (setErr) {
+            setError(mapOAuthError(setErr.message) || 'Failed to establish authentication session.');
+            return;
+          }
+        }
+
+        const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+        if (sessionErr || !sessionData.session?.user) {
+          setError('No active authentication session was returned. Please try signing in again.');
+          return;
+        }
+
+        setStatusMessage('Loading your DevBuild profile...');
+        const hydrated = await loadOrCreateSupabaseUser(sessionData.session.user);
+        setUser(hydrated);
+        routeByUserState(hydrated);
+        return;
+      }
+
+      if (!code) {
+        setError('Missing authorization code from Google.');
+        return;
+      }
+
+      window.history.replaceState({}, document.title, '/auth/callback');
+      const res = await apiFetch<{ user: AuthenticatedUser }>('/api/auth/google/callback', {
+        method: 'POST',
+        body: JSON.stringify({ code, state }),
+      });
+      await refreshUser();
+      routeByUserState(res.user);
+    };
+
+    run().catch((err: Error) => {
+      setError(mapOAuthError(err.message) || 'Unable to complete Google authentication.');
+    });
+  }, [params, refreshUser, setUser, navigate]);
+
+  return (
+    <PublicLayout>
+      <div className="min-h-[60vh] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-[#E5E7EB] rounded-xl p-8 text-center">
+          {error ? (
+            <>
+              <ErrorBanner message={error} />
+              <div className="mt-5 flex items-center justify-center gap-4 text-sm">
+                <Link to="/auth/sign-in" className="font-semibold text-[#1877F2] hover:underline">
+                  Return to Sign In
+                </Link>
+                <Link to="/" className="font-medium text-[#697386] hover:text-[#111318]">
+                  Home
+                </Link>
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-[#697386]">{statusMessage}</p>
+          )}
+        </div>
+      </div>
+    </PublicLayout>
+  );
+}
