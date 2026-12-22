@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, GitBranch } from 'lucide-react';
 import { AppLayout } from '../components/Layouts';
 import { useAuth } from '../client/AuthContext';
 import { apiFetch } from '../client/api';
@@ -97,6 +97,11 @@ interface DashboardData {
 export function DashboardPage() {
   const { user } = useAuth();
   const [data, setData] = useState<DashboardData | null>(null);
+  const [ghStatus, setGhStatus] = useState<{
+    configured: boolean;
+    connected: boolean;
+    account: { githubUsername: string } | null;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -106,6 +111,11 @@ export function DashboardPage() {
       .then(setData)
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
+    apiFetch<{ configured: boolean; connected: boolean; account: { githubUsername: string } | null }>(
+      '/api/github/status',
+    )
+      .then(setGhStatus)
+      .catch(() => {});
   }, []);
 
   return (
@@ -340,6 +350,33 @@ export function DashboardPage() {
 
             {/* Right Sidebar Column */}
             <div className="lg:col-span-4 space-y-6">
+              {/* Quick Access to GitHub */}
+              <section className="bg-white border border-[#E4E7EC] rounded-xl p-5 space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-[#0F141C] text-white flex items-center justify-center shrink-0">
+                    <GitBranch className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-bold text-[#0F141C]">GitHub Access</h2>
+                    <p className="text-xs text-[#5B6472] truncate">
+                      {ghStatus?.connected && ghStatus.account
+                        ? `Connected as @${ghStatus.account.githubUsername}`
+                        : ghStatus?.configured
+                          ? 'Not connected yet'
+                          : 'OAuth setup pending'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4E7EC] text-xs font-semibold">
+                  <Link to="/app/settings" className="text-[#1652C8] hover:underline">
+                    {ghStatus?.connected ? 'Manage connection' : 'Connect GitHub'}
+                  </Link>
+                  <Link to="/app/projects" className="text-[#5B6472] hover:text-[#0F141C]">
+                    Open projects →
+                  </Link>
+                </div>
+              </section>
+
               {/* Pending Applications */}
               {(data.incomingApplications.length > 0 || data.outgoingApplications.length > 0) && (
                 <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">

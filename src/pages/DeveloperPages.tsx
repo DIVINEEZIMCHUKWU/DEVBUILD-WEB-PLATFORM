@@ -13,6 +13,7 @@ import {
   SuccessBanner,
   formatRelativeDate,
 } from '../components/ui';
+import { GitHubAccountCard } from '../components/GitHubAccountCard';
 import {
   AVAILABILITY_OPTIONS,
   COLLABORATION_ARRANGEMENTS,
@@ -175,7 +176,7 @@ export function DeveloperDiscoveryPage() {
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">Find Developers</h1>
             <p className="text-sm text-[#697386]">
-              Discover active DevBuild members by technical stack, proficiency, availability, and background.
+              Discover active DEVBUILD members by technical stack, proficiency, availability, and background.
             </p>
           </div>
         </div>
@@ -343,7 +344,7 @@ export function DeveloperDiscoveryPage() {
         ) : developers.length === 0 ? (
           <EmptyState
             title="No matching developers found"
-            description="Try broadening your skill or location filters, or invite collaborators to join DevBuild."
+            description="Try broadening your skill or location filters, or invite collaborators to join DEVBUILD."
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -1412,7 +1413,9 @@ export function SettingsPage() {
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
         <SuccessBanner message={msg} onDismiss={() => setMsg(null)} />
 
-        <form onSubmit={savePrivacy} className="bg-white border border-[#E5E7EB] rounded-2xl p-6 space-y-4">
+        <GitHubAccountCard />
+
+        <form onSubmit={savePrivacy} className="bg-white border border-[#E4E7EC] rounded-2xl p-6 space-y-4">
           <h2 className="text-base font-bold text-[#111318]">Profile Privacy</h2>
           <label className="flex items-center gap-3 text-sm text-[#111318]">
             <input type="checkbox" checked={showLocation} onChange={(e) => setShowLocation(e.target.checked)} />
@@ -1433,7 +1436,7 @@ export function SettingsPage() {
               onChange={(e) => setAllowDirectMessages(e.target.value as 'everyone' | 'connections_only')}
               className="px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg bg-white"
             >
-              <option value="everyone">Allow any active DevBuild member</option>
+              <option value="everyone">Allow any active DEVBUILD member</option>
               <option value="connections_only">Accepted connections only</option>
             </select>
           </div>
@@ -1494,7 +1497,7 @@ export function SettingsPage() {
 
       <ConfirmDialog
         open={confirmDeactivate}
-        title="Deactivate your DevBuild account?"
+        title="Deactivate your DEVBUILD account?"
         description="You will be signed out immediately and will no longer appear in developer discovery."
         confirmLabel="Deactivate Account"
         danger

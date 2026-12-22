@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { DISCUSSION_CATEGORIES } from '../shared/types.ts';
 import { buildInstitutionShortCode, NIGERIAN_INSTITUTIONS } from '../shared/nigerianInstitutions.ts';
+import { VERIFIED_KNOWLEDGE_SEED } from './seedKnowledgeBase.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -570,6 +571,113 @@ export function initSchema(): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    -- GitHub OAuth Connections (tokens encrypted server-side ONLY)
+    CREATE TABLE IF NOT EXISTS github_connections (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      github_user_id INTEGER NOT NULL UNIQUE,
+      github_username TEXT NOT NULL,
+      avatar_url TEXT NOT NULL DEFAULT '',
+      profile_url TEXT NOT NULL DEFAULT '',
+      token_ciphertext TEXT NOT NULL,
+      token_iv TEXT NOT NULL,
+      token_tag TEXT NOT NULL,
+      scopes TEXT NOT NULL DEFAULT '',
+      connected_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- Primary GitHub Repository per Project (1-to-1 enforced)
+    CREATE TABLE IF NOT EXISTS project_repositories (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+      github_repo_id INTEGER NOT NULL UNIQUE,
+      owner_login TEXT NOT NULL,
+      repo_name TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      repo_url TEXT NOT NULL,
+      ownership_type TEXT NOT NULL DEFAULT 'creator' CHECK (ownership_type IN ('creator', 'organization')),
+      default_branch TEXT NOT NULL DEFAULT 'main',
+      is_private INTEGER NOT NULL DEFAULT 0,
+      webhook_id INTEGER,
+      webhook_status TEXT NOT NULL DEFAULT 'unconfigured',
+      last_synced_at TEXT,
+      last_sync_error TEXT NOT NULL DEFAULT '',
+      connected_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- GitHub Webhook & Activity Timeline
+    CREATE TABLE IF NOT EXISTS github_activity (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      repo_id TEXT NOT NULL REFERENCES project_repositories(id) ON DELETE CASCADE,
+      event_type TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      author_login TEXT NOT NULL DEFAULT '',
+      branch TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      summary TEXT NOT NULL DEFAULT '',
+      occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(repo_id, event_type, external_id)
+    );
+
+    -- GitHub Repository Collaborator Invitations
+    CREATE TABLE IF NOT EXISTS github_collaborator_invites (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      github_username TEXT NOT NULL,
+      permission TEXT NOT NULL DEFAULT 'push' CHECK (permission IN ('pull', 'triage', 'push', 'maintain')),
+      status TEXT NOT NULL DEFAULT 'invited' CHECK (status IN ('invited', 'accepted', 'revoked', 'failed')),
+      last_error TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(project_id, github_username)
+    );
+
+    -- Verified AI Assistant Knowledge Base Articles & Version History
+    CREATE TABLE IF NOT EXISTS knowledge_articles (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'General',
+      content TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published', 'archived')),
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS knowledge_article_versions (
+      id TEXT PRIMARY KEY,
+      article_id TEXT NOT NULL REFERENCES knowledge_articles(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      content TEXT NOT NULL,
+      status TEXT NOT NULL,
+      edited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    -- AI Assistant Query Logs, Unanswered Questions & Feedback
+    CREATE TABLE IF NOT EXISTS assistant_query_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      question TEXT NOT NULL,
+      answer_preview TEXT NOT NULL DEFAULT '',
+      matched_article_ids TEXT NOT NULL DEFAULT '[]',
+      was_unanswered INTEGER NOT NULL DEFAULT 0,
+      confidence TEXT NOT NULL DEFAULT 'high' CHECK (confidence IN ('high', 'low', 'unanswered')),
+      source_type TEXT NOT NULL DEFAULT 'kb' CHECK (source_type IN ('kb', 'live', 'fallback')),
+      feedback TEXT CHECK (feedback IN ('helpful', 'unhelpful')),
+      feedback_note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Performance Indexes
     CREATE INDEX IF NOT EXISTS idx_profiles_username ON profiles(username);
     CREATE INDEX IF NOT EXISTS idx_profiles_institution ON profiles(institution_id);
@@ -582,6 +690,9 @@ export function initSchema(): void {
     CREATE INDEX IF NOT EXISTS idx_discussions_cat ON discussions(category_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read, created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_github_activity_proj ON github_activity(project_id, occurred_at);
+    CREATE INDEX IF NOT EXISTS idx_knowledge_status_cat ON knowledge_articles(status, category);
+    CREATE INDEX IF NOT EXISTS idx_assistant_logs_created ON assistant_query_logs(created_at);
   `);
 }
 
@@ -769,22 +880,24 @@ export function seedInitialData(): void {
 
   // 4. Seed Default Platform Settings & Feature Flags
   const settingsDefaults: Array<[string, string]> = [
-    ['platform_name', 'DevBuild'],
-    ['platform_tagline', 'Build Together. Grow Together.'],
-    ['primary_color', '#1877F2'],
-    ['accent_color', '#F27A21'],
+    ['platform_name', 'DEVBUILD'],
+    ['platform_tagline', 'Build together. Learn together. Ship real products.'],
+    ['primary_color', '#1652C8'],
+    ['accent_color', '#E86C17'],
     ['registration_open', 'true'],
     ['allow_independent_developers', 'true'],
     ['require_institution_verification', 'false'],
     ['maintenance_mode', 'false'],
     ['announcement_banner', ''],
-    ['community_guidelines_summary', 'Collaborate respectfully, honour project commitments, share constructive code reviews, and protect private member data.'],
+    ['community_guidelines_summary', 'Collaborate respectfully, honour project commitments, communicate clearly around GitHub, and protect private member data.'],
   ];
   const insertSetting = db.prepare(`INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)`);
   for (const [k, v] of settingsDefaults) {
     insertSetting.run(k, v);
   }
-  db.prepare(`UPDATE platform_settings SET value = 'DevBuild' WHERE key = 'platform_name' AND value = 'DevGuild'`).run();
+  db.prepare(`UPDATE platform_settings SET value = 'DEVBUILD' WHERE key = 'platform_name' AND value IN ('DevGuild', 'DevBuild')`).run();
+  db.prepare(`UPDATE platform_settings SET value = 'Build together. Learn together. Ship real products.' WHERE key = 'platform_tagline' AND value = 'Build Together. Grow Together.'`).run();
+  db.prepare(`UPDATE platform_settings SET value = '#1652C8' WHERE key = 'primary_color' AND value = '#1877F2'`).run();
 
   const flagDefaults: Array<[string, number, string]> = [
     ['project_creation', 1, 'Allow active members to publish new software projects'],
@@ -793,10 +906,20 @@ export function seedInitialData(): void {
     ['community_discussions', 1, 'Enable public community discussion boards'],
     ['code_reviews', 1, 'Enable peer code review requests and feedback'],
     ['showcase_submissions', 1, 'Allow teams to submit completed projects to Showcase'],
+    ['github_integration', 1, 'Enable GitHub OAuth account linking and repository workspaces'],
   ];
   const insertFlag = db.prepare(`INSERT OR IGNORE INTO feature_flags (key, enabled, description) VALUES (?, ?, ?)`);
   for (const [k, e, d] of flagDefaults) {
     insertFlag.run(k, e, d);
+  }
+
+  // 5. Seed Verified AI Assistant Knowledge Base (idempotent by slug)
+  const insertArticle = db.prepare(`
+    INSERT OR IGNORE INTO knowledge_articles (id, slug, title, category, content, status, version)
+    VALUES (?, ?, ?, ?, ?, 'published', 1)
+  `);
+  for (const art of VERIFIED_KNOWLEDGE_SEED) {
+    insertArticle.run(uid(), art.slug, art.title, art.category, art.content);
   }
 }
 

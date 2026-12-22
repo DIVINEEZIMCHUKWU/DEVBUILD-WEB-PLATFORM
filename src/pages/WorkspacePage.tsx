@@ -5,6 +5,7 @@ import { AppLayout } from '../components/Layouts';
 import { apiFetch } from '../client/api';
 import { useAuth } from '../client/AuthContext';
 import { Avatar, EmptyState, ErrorBanner, LoadingSkeleton, SuccessBanner, formatRelativeDate } from '../components/ui';
+import { WorkspaceGitHubPanel } from '../components/WorkspaceGitHubPanel';
 import { PROJECT_ROLES, type TaskPriority, type TaskStatus } from '../shared/types';
 
 type WorkspaceTab =
@@ -373,7 +374,7 @@ export function WorkspacePage() {
     { id: 'tasks', label: '3. Tasks' },
     { id: 'milestones', label: '4. Milestones' },
     { id: 'discussions', label: '5. Project Chat' },
-    { id: 'repository', label: '6. Repository' },
+    { id: 'repository', label: '6. GitHub' },
     { id: 'updates', label: '7. Progress Updates' },
     { id: 'code_reviews', label: '8. Code Reviews' },
     { id: 'settings', label: '9. Settings' },
@@ -952,86 +953,22 @@ export function WorkspacePage() {
               </div>
             )}
 
-            {/* 6. Repository */}
+            {/* 6. GitHub */}
             {tab === 'repository' && (
-              <form onSubmit={saveRepoAndSettings} className="bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-4">
-                <h2 className="text-base font-bold text-[#111318]">Repository &amp; Deployment Links</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">GitHub Repository URL</label>
-                    <input
-                      type="url"
-                      disabled={!isLead}
-                      value={repoUrl}
-                      onChange={(e) => setRepoUrl(e.target.value)}
-                      placeholder="https://github.com/team/repo"
-                      className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Live Deployment URL</label>
-                    <input
-                      type="url"
-                      disabled={!isLead}
-                      value={liveUrl}
-                      onChange={(e) => setLiveUrl(e.target.value)}
-                      placeholder="https://app.example.com"
-                      className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">Documentation URL</label>
-                    <input
-                      type="url"
-                      disabled={!isLead}
-                      value={docsUrl}
-                      onChange={(e) => setDocsUrl(e.target.value)}
-                      placeholder="https://docs.example.com"
-                      className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold mb-1">GitHub Pull Request URLs (one per line)</label>
-                  <textarea
-                    rows={3}
-                    disabled={!isLead}
-                    value={prUrlsText}
-                    onChange={(e) => setPrUrlsText(e.target.value)}
-                    placeholder="https://github.com/team/repo/pull/12"
-                    className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
-                  />
-                </div>
-                <div className="flex flex-wrap gap-3 pt-2">
-                  {repoUrl && (
-                    <a
-                      href={repoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1877F2] hover:underline"
-                    >
-                      Open Repository <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  )}
-                  {liveUrl && (
-                    <a
-                      href={liveUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1877F2] hover:underline"
-                    >
-                      Open Live Deployment <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  )}
-                </div>
-                {isLead && (
-                  <div className="flex justify-end">
-                    <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#1877F2] rounded-lg">
-                      Save Repository Links
-                    </button>
-                  </div>
-                )}
-              </form>
+              <WorkspaceGitHubPanel
+                slug={slug || ''}
+                isLead={isLead}
+                members={data.members}
+                repoUrl={repoUrl}
+                setRepoUrl={setRepoUrl}
+                liveUrl={liveUrl}
+                setLiveUrl={setLiveUrl}
+                docsUrl={docsUrl}
+                setDocsUrl={setDocsUrl}
+                prUrlsText={prUrlsText}
+                setPrUrlsText={setPrUrlsText}
+                onSaveLinks={saveRepoAndSettings}
+              />
             )}
 
             {/* 7. Progress Updates */}

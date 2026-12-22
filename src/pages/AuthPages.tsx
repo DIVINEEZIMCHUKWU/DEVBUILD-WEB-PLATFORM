@@ -140,7 +140,7 @@ export function SignInPage() {
         <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-2xl p-8 shadow-xs">
           <div className="text-center">
             <h1 className="text-2xl font-bold text-[#111318]">
-              {mode === 'signin' ? 'Sign in to DevBuild' : 'Create your DevBuild account'}
+              {mode === 'signin' ? 'Sign in to DEVBUILD' : 'Create your DEVBUILD account'}
             </h1>
             <p className="mt-2 text-sm text-[#697386]">
               {mode === 'signin'
@@ -271,7 +271,7 @@ export function SignInPage() {
           <div className="mt-6 text-center text-sm text-[#697386]">
             {mode === 'signin' ? (
               <>
-                New to DevBuild?{' '}
+                New to DEVBUILD?{' '}
                 <button
                   type="button"
                   onClick={() => {
@@ -351,13 +351,13 @@ export function OAuthCallbackPage() {
     const routeByUserState = (hydrated: AuthenticatedUser) => {
       if (hydrated.accountState === 'suspended') {
         setError(
-          'Your DevBuild account is currently suspended. Protected community features are disabled.',
+          'Your DEVBUILD account is currently suspended. Protected community features are disabled.',
         );
         return;
       }
       if (hydrated.accountState === 'deactivated') {
         setError(
-          'Your DevBuild account has been deactivated. Contact platform administrators if you wish to restore access.',
+          'Your DEVBUILD account has been deactivated. Contact platform administrators if you wish to restore access.',
         );
         return;
       }
@@ -398,7 +398,7 @@ export function OAuthCallbackPage() {
           return;
         }
 
-        setStatusMessage('Loading your DevBuild profile...');
+        setStatusMessage('Loading your DEVBUILD profile...');
         const hydrated = await loadOrCreateSupabaseUser(sessionData.session.user);
         setUser(hydrated);
         routeByUserState(hydrated);

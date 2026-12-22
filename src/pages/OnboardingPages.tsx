@@ -87,8 +87,8 @@ function OnboardingShell({
           <ErrorBanner
             message={
               user.accountState === 'suspended'
-                ? 'Your DevBuild account is currently suspended. Onboarding and community access are disabled.'
-                : 'Your DevBuild account has been deactivated. Contact platform administrators to restore access.'
+                ? 'Your DEVBUILD account is currently suspended. Onboarding and community access are disabled.'
+                : 'Your DEVBUILD account has been deactivated. Contact platform administrators to restore access.'
             }
           />
           <button
@@ -1072,7 +1072,7 @@ export function OnboardingCollaborationPage() {
     <OnboardingShell
       step={4}
       title="Collaboration Preferences & Community Agreement"
-      subtitle="Configure how you want to partner with teams and confirm DevBuild community standards."
+      subtitle="Configure how you want to partner with teams and confirm DEVBUILD community standards."
     >
       <OnboardingErrorNotice
         message={error}
@@ -1253,7 +1253,7 @@ export function OnboardingCompletePage() {
         <div className="w-12 h-12 rounded-full bg-[#1877F2]/10 text-[#1877F2] flex items-center justify-center mx-auto">
           <Check className="w-6 h-6" />
         </div>
-        <h1 className="mt-4 text-2xl font-bold text-[#111318]">Welcome to DevBuild</h1>
+        <h1 className="mt-4 text-2xl font-bold text-[#111318]">Welcome to DEVBUILD</h1>
         <p className="mt-2 text-sm text-[#697386]">
           Your developer profile is now active. You have full access to Developer Discovery, Project Workspaces,
           Real-Time Messaging, Community Discussions, and Code Reviews.

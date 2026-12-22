@@ -62,6 +62,7 @@ import {
   AdminUserDetailPage,
   AdminUsersPage,
 } from './pages/AdminPages';
+import { AdminKnowledgePage } from './pages/AdminKnowledgePage';
 
 function FullPageLoader() {
   return (
@@ -486,6 +487,14 @@ export default function App() {
             element={
               <RequireStaff>
                 <AdminAuditLogsPage />
+              </RequireStaff>
+            }
+          />
+          <Route
+            path="/admin/knowledge"
+            element={
+              <RequireStaff>
+                <AdminKnowledgePage />
               </RequireStaff>
             }
           />

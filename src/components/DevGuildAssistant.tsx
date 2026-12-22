@@ -1,39 +1,42 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, RotateCcw, X, MessageCircle } from 'lucide-react';
+import { ArrowUp, MessageCircle, RotateCcw, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { apiFetch } from '../client/api';
 
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  logId?: string;
+  sourceType?: 'kb' | 'live' | 'fallback';
+  confidence?: 'high' | 'low' | 'unanswered';
+  matchedTitles?: string[];
+  feedback?: 'helpful' | 'unhelpful';
 }
 
 const STARTER_PROMPTS = [
+  'Who built DEVBUILD?',
   'How does onboarding work?',
-  'Who can join DevBuild?',
-  'How are private project workspaces secured?',
+  'How does GitHub integration work?',
   'Can I showcase a completed project?',
 ];
 
-function GeometricEmblem({ size = 28 }: { size?: number }) {
+function BrandEmblem({ size = 28 }: { size?: number }) {
   return (
     <span
-      className="relative inline-flex items-center justify-center rounded-lg overflow-hidden shrink-0"
+      className="relative inline-flex items-center justify-center rounded-lg overflow-hidden shrink-0 bg-[#1652C8]"
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      <span className="absolute inset-0 bg-gradient-to-br from-[#1877F2] via-[#2563EB] to-[#F27A21] opacity-95" />
       <svg
-        width={Math.round(size * 0.62)}
-        height={Math.round(size * 0.62)}
+        width={Math.round(size * 0.6)}
+        height={Math.round(size * 0.6)}
         viewBox="0 0 20 20"
         fill="none"
-        className="relative z-10"
       >
         <rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.5" stroke="#FFFFFF" strokeWidth="1.8" />
         <rect x="11" y="11" width="6.5" height="6.5" rx="1.5" stroke="#FFFFFF" strokeWidth="1.8" />
-        <circle cx="14.25" cy="5.75" r="2.25" fill="#FFFFFF" />
-        <circle cx="5.75" cy="14.25" r="2.25" fill="#FFFFFF" fillOpacity="0.65" />
+        <circle cx="14.25" cy="5.75" r="2.1" fill="#E86C17" />
+        <circle cx="5.75" cy="14.25" r="2.1" fill="#FFFFFF" fillOpacity="0.8" />
       </svg>
     </span>
   );
@@ -83,7 +86,7 @@ export function DevGuildAssistant() {
     setError(null);
     setLastFailedPrompt(null);
 
-    const historyPayload = messages.slice(-10).map((m) => ({
+    const historyPayload = messages.slice(-8).map((m) => ({
       role: m.role,
       content: m.content,
     }));
@@ -99,7 +102,13 @@ export function DevGuildAssistant() {
     setLoading(true);
 
     try {
-      const res = await apiFetch<{ reply: string }>('/api/assistant/chat', {
+      const res = await apiFetch<{
+        reply: string;
+        logId?: string;
+        sourceType?: 'kb' | 'live' | 'fallback';
+        confidence?: 'high' | 'low' | 'unanswered';
+        matchedTitles?: string[];
+      }>('/api/assistant/chat', {
         method: 'POST',
         body: JSON.stringify({
           message: trimmed,
@@ -112,6 +121,10 @@ export function DevGuildAssistant() {
           id: `a_${Date.now()}`,
           role: 'assistant',
           content: res.reply,
+          logId: res.logId,
+          sourceType: res.sourceType,
+          confidence: res.confidence,
+          matchedTitles: res.matchedTitles,
         },
       ]);
     } catch (err) {
@@ -120,6 +133,20 @@ export function DevGuildAssistant() {
       setLastFailedPrompt(trimmed);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const sendFeedback = async (msgId: string, logId: string, feedback: 'helpful' | 'unhelpful') => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, feedback } : m)),
+    );
+    try {
+      await apiFetch('/api/assistant/feedback', {
+        method: 'POST',
+        body: JSON.stringify({ logId, feedback }),
+      });
+    } catch {
+      // Non-blocking feedback update
     }
   };
 
@@ -147,21 +174,27 @@ export function DevGuildAssistant() {
     inputRef.current?.focus();
   };
 
+  const sourceLabel = (sourceType?: 'kb' | 'live' | 'fallback') => {
+    if (sourceType === 'live') return 'Live account data';
+    if (sourceType === 'fallback') return 'Support fallback';
+    return 'Verified knowledge';
+  };
+
   return (
     <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-3">
       {open && (
         <section
           role="dialog"
-          aria-label="DevBuild Assistant"
-          className="w-[calc(100vw-2.5rem)] sm:w-[400px] max-h-[min(600px,calc(100vh-6rem))] flex flex-col rounded-2xl border border-[#E5E7EB]/90 bg-white/88 backdrop-blur-xl shadow-[0_24px_64px_rgba(17,19,24,0.16)] overflow-hidden transition-all"
+          aria-label="DEVBUILD Guide"
+          className="w-[calc(100vw-2.5rem)] sm:w-[400px] max-h-[min(600px,calc(100vh-6rem))] flex flex-col rounded-2xl border border-[#E4E7EC] bg-white/95 backdrop-blur-xl shadow-[0_24px_64px_rgba(15,20,28,0.14)] overflow-hidden"
         >
-          {/* Header with subtle animated accent wash */}
-          <div className="relative px-4 py-3.5 border-b border-[#E5E7EB]/80 bg-gradient-to-r from-[#1877F2]/8 via-white/70 to-[#F27A21]/8 flex items-center justify-between gap-3">
+          {/* Header */}
+          <div className="px-4 py-3.5 border-b border-[#E4E7EC] bg-white/80 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <GeometricEmblem size={30} />
+              <BrandEmblem size={30} />
               <div className="min-w-0">
-                <h2 className="text-sm font-bold text-[#111318] truncate leading-tight">DevBuild Guide</h2>
-                <p className="text-[11px] text-[#697386] truncate">Platform &amp; onboarding Q&amp;A</p>
+                <h2 className="text-sm font-bold text-[#0F141C] truncate leading-tight">DEVBUILD Guide</h2>
+                <p className="text-[11px] text-[#5B6472] truncate">Grounded in verified platform docs</p>
               </div>
             </div>
 
@@ -172,7 +205,7 @@ export function DevGuildAssistant() {
                   onClick={handleClear}
                   title="Clear conversation"
                   aria-label="Clear conversation"
-                  className="p-1.5 rounded-lg text-[#697386] hover:text-[#111318] hover:bg-[#111318]/5 transition-colors"
+                  className="p-1.5 rounded-lg text-[#5B6472] hover:text-[#0F141C] hover:bg-[#F4F6F9] transition-colors"
                 >
                   <RotateCcw className="w-4 h-4" />
                 </button>
@@ -180,8 +213,8 @@ export function DevGuildAssistant() {
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                aria-label="Close DevBuild Guide"
-                className="p-1.5 rounded-lg text-[#697386] hover:text-[#111318] hover:bg-[#111318]/5 transition-colors"
+                aria-label="Close DEVBUILD Guide"
+                className="p-1.5 rounded-lg text-[#5B6472] hover:text-[#0F141C] hover:bg-[#F4F6F9] transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -189,24 +222,24 @@ export function DevGuildAssistant() {
           </div>
 
           {/* Conversation Body */}
-          <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5 bg-[#FFFFFF]/60">
+          <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5 bg-[#FFFFFF]">
             {configured === false ? (
-              <div className="p-4 rounded-xl bg-[#F5F7FA] border border-[#E5E7EB] text-xs text-[#697386] leading-relaxed">
-                <p className="font-semibold text-[#111318] mb-1">Assistant Unavailable</p>
+              <div className="p-4 rounded-xl bg-[#F4F6F9] border border-[#E4E7EC] text-xs text-[#5B6472] leading-relaxed">
+                <p className="font-semibold text-[#0F141C] mb-1">Guide Unavailable</p>
                 <p>
-                  The DevBuild Guide requires a server-side <code className="text-[#111318]">GEMINI_API_KEY</code>{' '}
-                  secret. Please configure it in the hosting environment and reload to ask questions.
+                  The DEVBUILD Guide is currently offline because the server&apos;s assistant service key is not
+                  configured. Please check back once enabled.
                 </p>
               </div>
             ) : messages.length === 0 ? (
               <div className="space-y-4">
-                <div className="p-3.5 rounded-xl bg-[#F5F7FA]/90 border border-[#E5E7EB]/80 text-xs text-[#111318] leading-relaxed">
-                  Ask how DevBuild works—from registration and mandatory onboarding to project workspaces, messaging,
-                  privacy protections, and the public showcase.
+                <div className="p-3.5 rounded-xl bg-[#F4F6F9] border border-[#E4E7EC] text-xs text-[#0F141C] leading-relaxed">
+                  Ask how DEVBUILD works — onboarding, projects, team roles, GitHub integration, Showcase approval, or
+                  platform guidelines. Unverified questions are never guessed.
                 </div>
 
                 <div className="space-y-1.5">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#697386] px-1">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6472] px-1">
                     Common Questions
                   </p>
                   <div className="grid grid-cols-1 gap-1.5">
@@ -215,7 +248,7 @@ export function DevGuildAssistant() {
                         key={prompt}
                         type="button"
                         onClick={() => void sendMessage(prompt)}
-                        className="text-left px-3 py-2 text-xs font-medium text-[#111318] bg-white/90 hover:bg-[#1877F2]/6 border border-[#E5E7EB] hover:border-[#1877F2]/40 rounded-lg transition-colors"
+                        className="text-left px-3 py-2 text-xs font-medium text-[#0F141C] bg-white hover:bg-[#F4F6F9] border border-[#E4E7EC] hover:border-[#1652C8]/40 rounded-lg transition-colors"
                       >
                         {prompt}
                       </button>
@@ -227,25 +260,55 @@ export function DevGuildAssistant() {
               messages.map((m) => (
                 <div
                   key={m.id}
-                  className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                  className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
                 >
                   <div
-                    className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs sm:text-[13px] leading-relaxed whitespace-pre-wrap ${
                       m.role === 'user'
-                        ? 'bg-[#1877F2] text-white rounded-br-sm'
-                        : 'bg-[#F5F7FA] text-[#111318] border border-[#E5E7EB]/80 rounded-bl-sm'
+                        ? 'bg-[#1652C8] text-white rounded-br-sm'
+                        : 'bg-[#F4F6F9] text-[#0F141C] border border-[#E4E7EC] rounded-bl-sm'
                     }`}
                   >
                     {m.content}
                   </div>
+
+                  {m.role === 'assistant' && (
+                    <div className="mt-1 px-1 flex items-center gap-3 text-[11px] text-[#5B6472]">
+                      <span>{sourceLabel(m.sourceType)}</span>
+                      {m.logId && (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void sendFeedback(m.id, m.logId!, 'helpful')}
+                            aria-label="Helpful"
+                            className={`p-1 rounded hover:bg-[#F4F6F9] transition-colors ${
+                              m.feedback === 'helpful' ? 'text-[#1652C8]' : 'text-[#5B6472]'
+                            }`}
+                          >
+                            <ThumbsUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void sendFeedback(m.id, m.logId!, 'unhelpful')}
+                            aria-label="Not helpful"
+                            className={`p-1 rounded hover:bg-[#F4F6F9] transition-colors ${
+                              m.feedback === 'unhelpful' ? 'text-[#E86C17]' : 'text-[#5B6472]'
+                            }`}
+                          >
+                            <ThumbsDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))
             )}
 
             {loading && (
               <div className="flex justify-start">
-                <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#F5F7FA] border border-[#E5E7EB]/80 text-xs text-[#697386]">
-                  Preparing answer...
+                <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#F4F6F9] border border-[#E4E7EC] text-xs text-[#5B6472]">
+                  Checking verified docs...
                 </div>
               </div>
             )}
@@ -268,11 +331,8 @@ export function DevGuildAssistant() {
 
           {/* Input Area */}
           {configured !== false && (
-            <form
-              onSubmit={handleSubmit}
-              className="p-3 border-t border-[#E5E7EB]/80 bg-white/90"
-            >
-              <div className="flex items-end gap-2 bg-[#F5F7FA] border border-[#E5E7EB] rounded-xl px-3 py-2 focus-within:border-[#1877F2] focus-within:ring-2 focus-within:ring-[#1877F2]/15 transition-all">
+            <form onSubmit={handleSubmit} className="p-3 border-t border-[#E4E7EC] bg-white">
+              <div className="flex items-end gap-2 bg-[#F4F6F9] border border-[#E4E7EC] rounded-xl px-3 py-2 focus-within:border-[#1652C8] focus-within:ring-2 focus-within:ring-[#1652C8]/15 transition-all">
                 <textarea
                   ref={inputRef}
                   rows={1}
@@ -285,21 +345,21 @@ export function DevGuildAssistant() {
                       void sendMessage(input);
                     }
                   }}
-                  placeholder="Ask about DevBuild..."
+                  placeholder="Ask about DEVBUILD..."
                   disabled={loading}
-                  className="flex-1 resize-none bg-transparent text-xs sm:text-sm text-[#111318] placeholder:text-[#697386] focus:outline-none max-h-24"
+                  className="flex-1 resize-none bg-transparent text-xs sm:text-sm text-[#0F141C] placeholder:text-[#5B6472] focus:outline-none max-h-24"
                 />
                 <button
                   type="submit"
                   disabled={loading || !input.trim()}
                   aria-label="Send question"
-                  className="p-1.5 rounded-lg bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-40 text-white transition-colors shrink-0"
+                  className="p-1.5 rounded-lg bg-[#1652C8] hover:bg-[#103FA0] disabled:opacity-40 text-white transition-colors shrink-0"
                 >
                   <ArrowUp className="w-4 h-4" />
                 </button>
               </div>
-              <div className="mt-1.5 px-1 flex items-center justify-between text-[10px] text-[#697386]">
-                <span>Public platform information only</span>
+              <div className="mt-1.5 px-1 flex items-center justify-between text-[10px] text-[#5B6472]">
+                <span>Verified facts only — no guesswork</span>
                 <span className="tabular-nums">
                   {input.length}/{maxLength}
                 </span>
@@ -309,19 +369,19 @@ export function DevGuildAssistant() {
         </section>
       )}
 
-      {/* Refined Floating Launcher (no robot/sparkle/AI icons) */}
+      {/* Refined Floating Launcher */}
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label={open ? 'Close DevBuild Guide' : 'Open DevBuild Guide'}
-        className="group inline-flex items-center gap-2.5 pl-2.5 pr-4 py-2 rounded-full bg-[#111318]/92 hover:bg-[#111318] backdrop-blur-md text-white border border-white/15 shadow-[0_12px_32px_rgba(17,19,24,0.24)] transition-all"
+        aria-label={open ? 'Close DEVBUILD Guide' : 'Open DEVBUILD Guide'}
+        className="group inline-flex items-center gap-2.5 pl-2.5 pr-4 py-2 rounded-full bg-[#0F141C] hover:bg-[#1B2432] text-white border border-white/10 shadow-[0_12px_32px_rgba(15,20,28,0.22)] transition-all"
       >
-        <GeometricEmblem size={26} />
+        <BrandEmblem size={26} />
         <span className="text-xs sm:text-sm font-semibold whitespace-nowrap">
-          {open ? 'Hide Guide' : 'Ask DevBuild'}
+          {open ? 'Hide Guide' : 'Ask DEVBUILD'}
         </span>
-        {!open && <MessageCircle className="w-3.5 h-3.5 text-[#F27A21] shrink-0" />}
+        {!open && <MessageCircle className="w-3.5 h-3.5 text-[#E86C17] shrink-0" />}
       </button>
     </div>
   );

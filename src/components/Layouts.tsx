@@ -8,13 +8,10 @@ import {
   LogOut,
   Menu,
   MessageSquare,
-  MessagesSquare,
   Shield,
   Users,
   X,
-  Code2,
   Award,
-  UserCheck,
   Settings,
   User,
 } from 'lucide-react';
@@ -32,10 +29,10 @@ export function BrandLogo({ to = '/' }: { to?: string }) {
     >
       <img
         src={DEVBUILD_LOGO_URL}
-        alt="DevBuild logo"
+        alt="DEVBUILD logo"
         className="h-8 w-8 rounded-lg object-contain shrink-0"
       />
-      <span>DevBuild</span>
+      <span>DEVBUILD</span>
     </Link>
   );
 }
@@ -56,18 +53,18 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
       ? 'Open Workspace'
       : user
         ? 'Complete Onboarding'
-        : 'Join DevBuild';
+        : 'Join DEVBUILD';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#FFFFFF] text-[#111318]">
+    <div className="min-h-screen flex flex-col bg-[#FFFFFF] text-[#0F141C]">
       {banner && (
-        <div className="bg-[#1877F2] text-white text-xs sm:text-sm py-2 px-4 text-center font-medium">
+        <div className="bg-[#1652C8] text-white text-xs sm:text-sm py-2 px-4 text-center font-medium">
           {banner}
         </div>
       )}
 
       {/* Strict 3-zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-[#E5E7EB]">
+      <header className="sticky top-0 z-40 glass-surface border-b border-[#E4E7EC]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <BrandLogo to="/" />
 
@@ -128,7 +125,7 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-3 shrink-0">
             <Link
               to={ctaTarget}
-              className="hidden sm:inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center justify-center px-4 py-2 text-sm font-semibold text-white bg-[#1652C8] hover:bg-[#103FA0] rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
               {ctaLabel}
             </Link>
@@ -186,14 +183,14 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
 
       <main className="flex-1">{children}</main>
 
-      <footer className="bg-[#F5F7FA] border-t border-[#E5E7EB]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-8">
+      <footer className="bg-[#F4F6F9] border-t border-[#E4E7EC]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-14">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-10">
             <div className="md:col-span-2">
               <BrandLogo to="/" />
-              <p className="mt-3 text-sm text-[#697386] max-w-md leading-relaxed">
-                Build Together. Grow Together. A professional developer collaboration, project-building and
-                engineering community platform open to institutions and independent builders worldwide.
+              <p className="mt-3 text-sm text-[#5B6472] max-w-md leading-relaxed">
+                Build together. Learn together. Ship real products. An independent collaborative ecosystem where
+                developers, designers, product builders, and strategists form teams and deliver real software.
               </p>
             </div>
             <div>
@@ -201,7 +198,7 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
               <ul className="space-y-2 text-sm text-[#697386]">
                 <li>
                   <Link to="/about" className="hover:text-[#111318]">
-                    About DevBuild
+                    About DEVBUILD
                   </Link>
                 </li>
                 <li>
@@ -237,9 +234,9 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
               </ul>
             </div>
           </div>
-          <div className="mt-10 pt-6 border-t border-[#E5E7EB] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#697386]">
-            <span>© {new Date().getFullYear()} DevBuild. All rights reserved.</span>
-            <span>Multi-institution &amp; independent engineering network</span>
+          <div className="mt-10 pt-6 border-t border-[#E4E7EC] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#5B6472]">
+            <span>© {new Date().getFullYear()} DEVBUILD. All rights reserved.</span>
+            <span>Built by Comr. Divine Ezimchukwu</span>
           </div>
         </div>
       </footer>
@@ -249,12 +246,9 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
 
 const memberNavItems = [
   { to: '/app/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { to: '/app/projects', label: 'Explore Projects', icon: FolderKanban },
-  { to: '/app/developers', label: 'Find Developers', icon: Users },
-  { to: '/app/teams', label: 'My Teams', icon: UserCheck },
+  { to: '/app/projects', label: 'Projects', icon: FolderKanban },
+  { to: '/app/developers', label: 'Discover Members', icon: Users },
   { to: '/app/messages', label: 'Messages', icon: MessageSquare },
-  { to: '/app/discussions', label: 'Discussions', icon: MessagesSquare },
-  { to: '/app/code-reviews', label: 'Code Reviews', icon: Code2 },
   { to: '/app/showcase', label: 'Showcase', icon: Award },
 ];
 
@@ -278,7 +272,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
         <div className="max-w-md w-full bg-white border border-[#E5E7EB] rounded-xl p-8 text-center">
           <h1 className="text-xl font-bold text-[#111318]">Scheduled Platform Maintenance</h1>
           <p className="mt-2 text-sm text-[#697386]">
-            DevBuild is temporarily undergoing scheduled maintenance. Please check back shortly.
+            DEVBUILD is temporarily undergoing scheduled maintenance. Please check back shortly.
           </p>
           <button
             type="button"
@@ -526,6 +520,7 @@ const adminNavItems = [
   { to: '/admin/programmes', label: 'Programmes' },
   { to: '/admin/showcase', label: 'Showcase' },
   { to: '/admin/analytics', label: 'Analytics' },
+  { to: '/admin/knowledge', label: 'Knowledge Base' },
   { to: '/admin/roles', label: 'Roles' },
   { to: '/admin/audit-logs', label: 'Audit Logs' },
   { to: '/admin/settings', label: 'Platform Settings' },
@@ -542,7 +537,7 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-[#111318] text-white">
         <div className="h-16 px-5 flex items-center justify-between border-b border-white/10">
           <Link to="/admin" className="text-base font-bold tracking-tight text-white">
-            DevBuild Admin
+            DEVBUILD Admin
           </Link>
           <span className="text-[11px] font-medium text-[#F27A21] uppercase tracking-wider">
             {user?.role.replace('_', ' ')}
@@ -622,7 +617,7 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
           <div className="fixed inset-0 bg-[#111318]/40" onClick={() => setMobileOpen(false)} />
           <div className="relative w-64 bg-[#111318] text-white h-full flex flex-col z-10">
             <div className="h-16 px-4 flex items-center justify-between border-b border-white/10">
-              <span className="font-bold">DevBuild Admin</span>
+              <span className="font-bold">DEVBUILD Admin</span>
               <button type="button" onClick={() => setMobileOpen(false)} className="text-white/70">
                 <X className="w-5 h-5" />
               </button>

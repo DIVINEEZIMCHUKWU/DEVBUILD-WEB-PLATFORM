@@ -179,7 +179,7 @@ export function DiscussionsListPage() {
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">Community Discussions</h1>
             <p className="text-sm text-[#697386]">
-              Share architecture ideas, ask technical questions, and learn from engineers across DevBuild.
+              Share architecture ideas, ask technical questions, and learn from engineers across DEVBUILD.
             </p>
           </div>
           <Link
@@ -1583,7 +1583,7 @@ export function MemberShowcasePage() {
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">Project Showcase</h1>
             <p className="text-sm text-[#697386]">
-              Submit completed team projects for review and browse approved DevBuild builds.
+              Submit completed team projects for review and browse approved DEVBUILD builds.
             </p>
           </div>
           <button

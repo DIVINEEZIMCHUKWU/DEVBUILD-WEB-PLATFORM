@@ -180,7 +180,7 @@ export function AdminOverviewPage() {
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">Platform Overview</h1>
             <p className="text-sm text-[#697386]">
-              Live database metrics across DevBuild members, projects, discussions, and safety moderation.
+              Live database metrics across DEVBUILD members, projects, discussions, and safety moderation.
             </p>
           </div>
           <Link

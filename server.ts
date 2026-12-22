@@ -14,6 +14,7 @@ import messagingRoutes from './src/server/routes/messagingRoutes.ts';
 import communityRoutes from './src/server/routes/communityRoutes.ts';
 import adminRoutes from './src/server/routes/adminRoutes.ts';
 import assistantRoutes from './src/server/routes/assistantRoutes.ts';
+import githubRoutes, { handleGitHubWebhook } from './src/server/routes/githubRoutes.ts';
 
 dotenv.config();
 
@@ -22,6 +23,10 @@ async function startServer() {
   const port = Number(process.env.PORT || 3000);
 
   app.set('trust proxy', 1);
+
+  // GitHub webhooks require the raw request body for HMAC-SHA256 verification (before express.json & CSRF)
+  app.post('/api/github/webhook', express.raw({ type: 'application/json', limit: '2mb' }), handleGitHubWebhook);
+
   app.use(express.json({ limit: '4mb' }));
 
   // Attach authenticated user from HttpOnly session cookie or Bearer header
@@ -36,6 +41,7 @@ async function startServer() {
   app.use('/api', messagingRoutes);
   app.use('/api', communityRoutes);
   app.use('/api', assistantRoutes);
+  app.use('/api', githubRoutes);
   app.use('/api/admin', adminRoutes);
 
   // API 404 handler

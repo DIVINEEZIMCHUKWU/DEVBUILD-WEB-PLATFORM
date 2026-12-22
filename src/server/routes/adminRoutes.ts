@@ -935,4 +935,171 @@ router.put('/settings', requireSuperAdmin, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
+// ==================== K. VERIFIED AI KNOWLEDGE BASE & ASSISTANT LOGS ====================
+router.get('/knowledge', requireStaff, (_req, res) => {
+  const articles = db
+    .prepare(
+      `SELECT ka.*, pr.display_name as updated_by_name,
+              (SELECT COUNT(*) FROM knowledge_article_versions v WHERE v.article_id = ka.id) as version_count
+       FROM knowledge_articles ka
+       LEFT JOIN profiles pr ON pr.user_id = ka.updated_by
+       ORDER BY CASE ka.status WHEN 'published' THEN 1 WHEN 'draft' THEN 2 ELSE 3 END, ka.category ASC, ka.title ASC`,
+    )
+    .all();
+
+  // Do NOT expose private user identities on general query logs; return question text + aggregate signals only
+  const logs = db
+    .prepare(
+      `SELECT id, question, answer_preview, was_unanswered, confidence, source_type, feedback, feedback_note, created_at
+       FROM assistant_query_logs
+       ORDER BY created_at DESC
+       LIMIT 150`,
+    )
+    .all();
+
+  const summary = {
+    publishedCount: (db.prepare(`SELECT COUNT(*) as c FROM knowledge_articles WHERE status = 'published'`).get() as { c: number }).c,
+    draftCount: (db.prepare(`SELECT COUNT(*) as c FROM knowledge_articles WHERE status = 'draft'`).get() as { c: number }).c,
+    totalQueries: (db.prepare(`SELECT COUNT(*) as c FROM assistant_query_logs`).get() as { c: number }).c,
+    unansweredCount: (db.prepare(`SELECT COUNT(*) as c FROM assistant_query_logs WHERE was_unanswered = 1`).get() as { c: number }).c,
+    lowConfidenceCount: (db.prepare(`SELECT COUNT(*) as c FROM assistant_query_logs WHERE confidence = 'low'`).get() as { c: number }).c,
+    unhelpfulCount: (db.prepare(`SELECT COUNT(*) as c FROM assistant_query_logs WHERE feedback = 'unhelpful'`).get() as { c: number }).c,
+    helpfulCount: (db.prepare(`SELECT COUNT(*) as c FROM assistant_query_logs WHERE feedback = 'helpful'`).get() as { c: number }).c,
+  };
+
+  res.json({ articles, logs, summary });
+});
+
+router.post('/knowledge', requireAdmin, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    title: z.string().trim().min(3).max(160),
+    category: z.string().trim().min(2).max(60).default('General'),
+    content: z.string().trim().min(10).max(8000),
+    status: z.enum(['draft', 'published', 'archived']).default('published'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide a valid title, category, and content.' });
+    return;
+  }
+
+  const baseSlug = slugify(parsed.data.title) || 'article';
+  let slug = baseSlug;
+  let n = 1;
+  while (db.prepare('SELECT 1 FROM knowledge_articles WHERE slug = ?').get(slug)) {
+    slug = `${baseSlug}-${n++}`;
+  }
+
+  const id = uid();
+  db.prepare(`
+    INSERT INTO knowledge_articles (id, slug, title, category, content, status, version, updated_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?, datetime('now'), datetime('now'))
+  `).run(id, slug, parsed.data.title, parsed.data.category, parsed.data.content, parsed.data.status, req.authUser!.id);
+
+  db.prepare(`
+    INSERT INTO knowledge_article_versions (id, article_id, version, title, category, content, status, edited_by)
+    VALUES (?, ?, 1, ?, ?, ?, ?, ?)
+  `).run(uid(), id, parsed.data.title, parsed.data.category, parsed.data.content, parsed.data.status, req.authUser!.id);
+
+  recordAuditLog(req.authUser!.id, 'KNOWLEDGE_ARTICLE_CREATED', 'knowledge_article', id, {
+    title: parsed.data.title,
+    status: parsed.data.status,
+  });
+
+  res.status(201).json({ id, slug });
+});
+
+router.put('/knowledge/:id', requireAdmin, (req: AuthedRequest, res) => {
+  const existing = db.prepare('SELECT * FROM knowledge_articles WHERE id = ?').get(req.params.id) as
+    | { id: string; title: string; category: string; content: string; status: string; version: number }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Knowledge article not found.' });
+    return;
+  }
+
+  const schema = z.object({
+    title: z.string().trim().min(3).max(160),
+    category: z.string().trim().min(2).max(60),
+    content: z.string().trim().min(10).max(8000),
+    status: z.enum(['draft', 'published', 'archived']),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Provide valid article details.' });
+    return;
+  }
+
+  const nextVersion = Number(existing.version || 1) + 1;
+  db.prepare(`
+    UPDATE knowledge_articles
+    SET title = ?, category = ?, content = ?, status = ?, version = ?, updated_by = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `).run(
+    parsed.data.title,
+    parsed.data.category,
+    parsed.data.content,
+    parsed.data.status,
+    nextVersion,
+    req.authUser!.id,
+    existing.id,
+  );
+
+  db.prepare(`
+    INSERT INTO knowledge_article_versions (id, article_id, version, title, category, content, status, edited_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    uid(),
+    existing.id,
+    nextVersion,
+    parsed.data.title,
+    parsed.data.category,
+    parsed.data.content,
+    parsed.data.status,
+    req.authUser!.id,
+  );
+
+  recordAuditLog(req.authUser!.id, 'KNOWLEDGE_ARTICLE_UPDATED', 'knowledge_article', existing.id, {
+    title: parsed.data.title,
+    version: nextVersion,
+    status: parsed.data.status,
+  });
+
+  res.json({ ok: true, version: nextVersion });
+});
+
+router.delete('/knowledge/:id', requireAdmin, (req: AuthedRequest, res) => {
+  const existing = db.prepare('SELECT id, title FROM knowledge_articles WHERE id = ?').get(req.params.id) as
+    | { id: string; title: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Knowledge article not found.' });
+    return;
+  }
+  db.prepare('DELETE FROM knowledge_articles WHERE id = ?').run(existing.id);
+  recordAuditLog(req.authUser!.id, 'KNOWLEDGE_ARTICLE_DELETED', 'knowledge_article', existing.id, {
+    title: existing.title,
+  });
+  res.json({ ok: true });
+});
+
+router.get('/knowledge/:id/versions', requireStaff, (req, res) => {
+  const versions = db
+    .prepare(
+      `SELECT v.*, pr.display_name as editor_name
+       FROM knowledge_article_versions v
+       LEFT JOIN profiles pr ON pr.user_id = v.edited_by
+       WHERE v.article_id = ?
+       ORDER BY v.version DESC`,
+    )
+    .all(req.params.id);
+  res.json({ versions });
+});
+
+router.delete('/knowledge/logs/:logId', requireAdmin, (req: AuthedRequest, res) => {
+  db.prepare('DELETE FROM assistant_query_logs WHERE id = ?').run(req.params.logId);
+  recordAuditLog(req.authUser!.id, 'ASSISTANT_LOG_DISMISSED', 'assistant_query_log', req.params.logId, {});
+  res.json({ ok: true });
+});
+
 export default router;
