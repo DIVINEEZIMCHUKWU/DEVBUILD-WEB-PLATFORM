@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { db, findOrCreateCustomInstitution, uid } from '../db.ts';
 import { getHydratedUser, requireAuth, sanitizeUrl, type AuthedRequest } from '../auth.ts';
 import { createSupabaseServerAdminClient, createSupabaseServerUserClient } from '../supabase.ts';
+import { avatarStoragePathFromUrl, deletePrivateAvatar, readPrivateAvatar, uploadPrivateAvatar } from '../avatarStorage.ts';
 import { CURRENT_POLICY_VERSIONS } from '../../shared/types.ts';
 import { OTHER_INSTITUTION_VALUE } from '../../shared/nigerianInstitutions.ts';
 
@@ -78,7 +79,14 @@ const uploadSchema = z.object({
   purpose: z.enum(['avatar', 'project_cover', 'showcase']).default('avatar'),
 });
 
-router.post('/uploads/image', requireAuth, (req: AuthedRequest, res) => {
+function imageBytesMatchMime(buffer: Buffer, mimeType: string): boolean {
+  if (mimeType === 'image/jpeg') return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  if (mimeType === 'image/png') return buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  if (mimeType === 'image/webp') return buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP';
+  return false;
+}
+
+router.post('/uploads/image', requireAuth, async (req: AuthedRequest, res) => {
   const parsed = uploadSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid image. Use PNG, JPEG, or WebP under 2MB.' });
@@ -89,6 +97,22 @@ router.post('/uploads/image', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'File size exceeds 2MB limit.' });
     return;
   }
+  if (!imageBytesMatchMime(buffer, parsed.data.mimeType)) {
+    res.status(400).json({ error: 'The file contents do not match the selected image type.' });
+    return;
+  }
+
+  if (parsed.data.purpose === 'avatar') {
+    try {
+      const url = await uploadPrivateAvatar(req.authUser!.id, buffer, parsed.data.mimeType);
+      res.status(201).json({ url });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Avatar upload failed.';
+      const notConfigured = message.includes('not configured');
+      res.status(notConfigured ? 503 : 502).json({ error: message });
+    }
+    return;
+  }
 
   const assetId = uid();
   db.prepare(`
@@ -97,6 +121,61 @@ router.post('/uploads/image', requireAuth, (req: AuthedRequest, res) => {
   `).run(assetId, req.authUser!.id, parsed.data.mimeType, parsed.data.dataBase64, buffer.length, parsed.data.purpose);
 
   res.status(201).json({ url: `/api/uploads/${assetId}` });
+});
+
+router.get('/storage/avatar/:userId/:fileName', requireAuth, async (req: AuthedRequest, res) => {
+  const viewer = req.authUser!;
+  const ownerId = String(req.params.userId || '');
+  const fileName = String(req.params.fileName || '');
+  const path = avatarStoragePathFromUrl(`/api/storage/avatar/${encodeURIComponent(ownerId)}/${encodeURIComponent(fileName)}`);
+  if (!path) {
+    res.status(404).json({ error: 'Avatar not found.' });
+    return;
+  }
+
+  const owner = db.prepare('SELECT account_state FROM users WHERE id = ?').get(ownerId) as
+    | { account_state: string }
+    | undefined;
+  const blocked = viewer.id !== ownerId && db.prepare(`
+    SELECT 1 FROM blocked_users
+    WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
+  `).get(viewer.id, ownerId, ownerId, viewer.id);
+  if (!owner || blocked || (viewer.id !== ownerId && (viewer.accountState !== 'active' || owner.account_state !== 'active'))) {
+    res.status(404).json({ error: 'Avatar not found.' });
+    return;
+  }
+
+  const image = await readPrivateAvatar(path);
+  if (!image) {
+    res.status(404).json({ error: 'Avatar not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', image.mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(image.buffer);
+});
+
+router.delete('/uploads/avatar', requireAuth, async (req: AuthedRequest, res) => {
+  const url = typeof req.body?.url === 'string' ? req.body.url : '';
+  const path = avatarStoragePathFromUrl(url, req.authUser!.id);
+  if (!path) {
+    res.status(400).json({ error: 'The avatar URL does not belong to your account.' });
+    return;
+  }
+  const profile = db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(req.authUser!.id) as
+    | { avatar_url: string | null }
+    | undefined;
+  if (profile?.avatar_url === url) {
+    res.status(409).json({ error: 'Save a different profile photo before removing the current one.' });
+    return;
+  }
+  const deleted = await deletePrivateAvatar(url, req.authUser!.id);
+  if (!deleted) {
+    res.status(502).json({ error: 'Could not remove the uploaded avatar. Please retry.' });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 router.get('/uploads/:id', (req: AuthedRequest, res) => {
@@ -141,11 +220,34 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
     return;
   }
   const userId = req.authUser!.id;
-  const avatar = parsed.data.avatarUrl?.startsWith('/api/uploads/')
-    ? parsed.data.avatarUrl
-    : parsed.data.avatarUrl
-      ? sanitizeUrl(parsed.data.avatarUrl) || null
-      : null;
+  const suppliedAvatar = parsed.data.avatarUrl;
+  let avatar: string | null | undefined;
+  if (suppliedAvatar === undefined) {
+    avatar = undefined;
+  } else if (suppliedAvatar === null || suppliedAvatar === '') {
+    avatar = null;
+  } else if (avatarStoragePathFromUrl(suppliedAvatar, userId)) {
+    avatar = suppliedAvatar;
+  } else if (suppliedAvatar.startsWith('/api/storage/avatar/')) {
+    res.status(400).json({ error: 'Avatar storage paths must belong to your account.' });
+    return;
+  } else if (suppliedAvatar.startsWith('/api/uploads/')) {
+    const assetId = suppliedAvatar.slice('/api/uploads/'.length);
+    const asset = db.prepare('SELECT owner_id, purpose FROM uploaded_assets WHERE id = ?').get(assetId) as
+      | { owner_id: string; purpose: string }
+      | undefined;
+    if (!asset || asset.owner_id !== userId || asset.purpose !== 'avatar') {
+      res.status(400).json({ error: 'The uploaded avatar does not belong to your account.' });
+      return;
+    }
+    avatar = suppliedAvatar;
+  } else {
+    avatar = sanitizeUrl(suppliedAvatar) || null;
+  }
+
+  const previousAvatar = (db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(userId) as
+    | { avatar_url: string | null }
+    | undefined)?.avatar_url || null;
 
   const sbPatch: Record<string, unknown> = {
     full_name: parsed.data.fullName,
@@ -154,7 +256,7 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
     city: parsed.data.city,
     bio: parsed.data.bio,
   };
-  if (avatar) sbPatch.avatar_url = avatar;
+  if (avatar !== undefined) sbPatch.avatar_url = avatar;
 
   const sbSync = await syncSupabaseProfileFields(req, sbPatch, 2);
   if (!sbSync.ok) {
@@ -167,17 +269,26 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
 
   db.prepare(`
     UPDATE profiles
-    SET full_name = ?, display_name = ?, avatar_url = COALESCE(?, avatar_url), country = ?, city = ?, bio = ?, updated_at = datetime('now')
+    SET full_name = ?, display_name = ?, avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END,
+        country = ?, city = ?, bio = ?, updated_at = datetime('now')
     WHERE user_id = ?
   `).run(
     parsed.data.fullName,
     parsed.data.displayName,
-    avatar,
+    avatar !== undefined ? 1 : 0,
+    avatar ?? null,
     parsed.data.country,
     parsed.data.city,
     parsed.data.bio,
     userId,
   );
+
+  if (avatar !== undefined && previousAvatar && previousAvatar !== avatar) {
+    const deleted = await deletePrivateAvatar(previousAvatar, userId);
+    if (!deleted && avatarStoragePathFromUrl(previousAvatar, userId)) {
+      console.warn('[DEVBUILD] Replaced avatar cleanup was unsuccessful.');
+    }
+  }
 
   db.prepare(`
     UPDATE users
@@ -514,7 +625,7 @@ router.post('/onboarding/complete', requireOnboardingAccess, async (req: AuthedR
         return;
       }
 
-      await userSb.from('policy_acceptances').upsert(
+      const { error: policyErr } = await userSb.from('policy_acceptances').upsert(
         [
           { user_id: req.supabaseUser.id, policy_type: 'terms', policy_version: CURRENT_POLICY_VERSIONS.terms, accepted_at: now },
           { user_id: req.supabaseUser.id, policy_type: 'privacy', policy_version: CURRENT_POLICY_VERSIONS.privacy, accepted_at: now },
@@ -522,6 +633,13 @@ router.post('/onboarding/complete', requireOnboardingAccess, async (req: AuthedR
         ],
         { onConflict: 'user_id,policy_type,policy_version', ignoreDuplicates: true },
       );
+      if (policyErr) {
+        res.status(400).json({
+          error: `Could not record your policy acceptance in Supabase: ${policyErr.message}`,
+          code: 'POLICY_ACCEPTANCE_FAILED',
+        });
+        return;
+      }
 
       // Re-check current account_state under caller's RLS before any admin-key activation
       const { data: currentSbProfile, error: readErr } = await userSb

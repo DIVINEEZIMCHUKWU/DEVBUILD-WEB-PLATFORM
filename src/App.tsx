@@ -61,6 +61,7 @@ import {
   AdminSkillsPage,
   AdminUserDetailPage,
   AdminUsersPage,
+  SuperAdminEntryPage,
 } from './pages/AdminPages';
 import { AdminKnowledgePage } from './pages/AdminKnowledgePage';
 
@@ -135,6 +136,18 @@ function RequireStaff({ children }: { children: React.ReactNode }) {
   if (!['moderator', 'admin', 'super_admin'].includes(user.role)) {
     return <Navigate to="/app/dashboard" replace />;
   }
+  return <>{children}</>;
+}
+
+function RequireAdmin({ children }: { children: React.ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) return <FullPageLoader />;
+  if (!user) return <Navigate to="/auth/sign-in" replace />;
+  if (user.accountState === 'suspended' || user.accountState === 'deactivated') {
+    return <AccountRestrictedView state={user.accountState} />;
+  }
+  if (user.accountState !== 'active') return <Navigate to="/onboarding" replace />;
+  if (!['admin', 'super_admin'].includes(user.role)) return <Navigate to="/admin" replace />;
   return <>{children}</>;
 }
 
@@ -379,6 +392,10 @@ export default function App() {
 
           {/* Administrative Application Routes */}
           <Route
+            path="/admin/super"
+            element={<SuperAdminEntryPage />}
+          />
+          <Route
             path="/admin"
             element={
               <RequireStaff>
@@ -461,9 +478,9 @@ export default function App() {
           <Route
             path="/admin/showcase"
             element={
-              <RequireStaff>
+              <RequireAdmin>
                 <AdminShowcasePage />
-              </RequireStaff>
+              </RequireAdmin>
             }
           />
           <Route

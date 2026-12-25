@@ -489,7 +489,7 @@ export function MessagingPage() {
               Direct developer conversations, group discussions, and private project chats.
             </p>
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               onClick={() => {
@@ -619,7 +619,7 @@ export function MessagingPage() {
 
             {/* Active Thread Pane */}
             <div
-              className={`lg:col-span-8 flex flex-col h-[620px] ${
+              className={`lg:col-span-8 flex flex-col h-[min(620px,calc(100dvh-13rem))] min-h-[420px] ${
                 conversationId ? 'flex' : 'hidden lg:flex'
               }`}
             >
@@ -808,7 +808,7 @@ export function MessagingPage() {
                                 </div>
                               </div>
 
-                              <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                              <div className="flex items-center gap-3 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 transition-opacity">
                                 <button
                                   type="button"
                                   onClick={() => setReplyTo(m)}
@@ -918,7 +918,7 @@ export function MessagingPage() {
       {/* Modal: Start Direct Message */}
       {showNewDirect && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
-          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-5 shadow-xl space-y-4">
+          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 shadow-xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-[#111318]">Start Direct Conversation</h3>
               <button type="button" onClick={() => setShowNewDirect(false)} className="text-[#697386]">
@@ -968,7 +968,7 @@ export function MessagingPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
           <form
             onSubmit={createGroupConversation}
-            className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-5 shadow-xl space-y-4"
+            className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 shadow-xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-[#111318]">Create Group Conversation</h3>
@@ -1049,7 +1049,7 @@ export function MessagingPage() {
       {/* Modal: Group / Project Participants */}
       {showParticipants && activeConv && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
-          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-5 shadow-xl space-y-4">
+          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 shadow-xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-[#111318]">
                 Participants ({members.length})
@@ -1157,7 +1157,7 @@ export function MessagingPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
           <form
             onSubmit={handleReportMessage}
-            className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-5 shadow-xl space-y-4"
+            className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 shadow-xl space-y-4"
           >
             <h3 className="text-base font-semibold text-[#111318]">Report Inappropriate Message</h3>
             <p className="text-xs text-[#697386]">

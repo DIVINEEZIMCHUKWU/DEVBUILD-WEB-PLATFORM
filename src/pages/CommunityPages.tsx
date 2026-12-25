@@ -1038,8 +1038,15 @@ export function CodeReviewsPage() {
 
   useEffect(() => {
     void loadReviews();
-    void apiFetch<{ teams: Array<{ id: string; title: string }> }>('/api/teams')
-      .then((d) => setTeams(d.teams))
+    void apiFetch<{
+      createdProjects: Array<{ id: string; title: string }>;
+      joinedProjects: Array<{ id: string; title: string }>;
+    }>('/api/teams')
+      .then((d) => {
+        const merged = [...(d.createdProjects || []), ...(d.joinedProjects || [])];
+        const unique = Array.from(new Map(merged.map((p) => [p.id, p])).values());
+        setTeams(unique);
+      })
       .catch(() => {});
   }, [loadReviews]);
 
@@ -1509,11 +1516,16 @@ export function MemberShowcasePage() {
       const [subRes, pubRes, teamRes] = await Promise.all([
         apiFetch<{ submissions: ShowcaseSubmission[] }>('/api/showcase/my-submissions'),
         apiFetch<{ entries: PublicShowcaseEntry[] }>('/api/public/showcase'),
-        apiFetch<{ teams: Array<{ id: string; title: string; category: string }> }>('/api/teams'),
+        apiFetch<{
+          createdProjects: Array<{ id: string; title: string; category: string }>;
+          joinedProjects: Array<{ id: string; title: string; category: string }>;
+        }>('/api/teams'),
       ]);
       setSubmissions(subRes.submissions);
       setPublished(pubRes.entries);
-      setTeams(teamRes.teams);
+      const mergedTeams = [...(teamRes.createdProjects || []), ...(teamRes.joinedProjects || [])];
+      const uniqueTeams = Array.from(new Map(mergedTeams.map((p) => [p.id, p])).values());
+      setTeams(uniqueTeams);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to load showcase data.');
     } finally {
@@ -1740,7 +1752,7 @@ export function MemberShowcasePage() {
                   </button>
                 </div>
                 {contributors.map((c, idx) => (
-                  <div key={idx} className="grid grid-cols-2 gap-2">
+                  <div key={idx} className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <input
                       type="text"
                       required

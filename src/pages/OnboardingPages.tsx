@@ -211,6 +211,7 @@ export function OnboardingPersonalPage() {
 
   const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.currentTarget.value = '';
     if (!file) return;
     setError(null);
     setAuthExpired(false);
@@ -221,6 +222,9 @@ export function OnboardingPersonalPage() {
         method: 'POST',
         body: JSON.stringify({ ...payload, purpose: 'avatar' }),
       });
+      if (avatarUrl && avatarUrl !== p?.avatarUrl && avatarUrl.startsWith('/api/storage/avatar/')) {
+        void apiFetch('/api/uploads/avatar', { method: 'DELETE', body: JSON.stringify({ url: avatarUrl }) }).catch(() => {});
+      }
       setAvatarUrl(res.url);
     } catch (err) {
       setAuthExpired(isSessionError(err));
@@ -290,7 +294,7 @@ export function OnboardingPersonalPage() {
         }}
       />
       <form onSubmit={handleSubmit} className="mt-4 space-y-5">
-        <div className="flex items-center gap-5">
+        <div className="flex flex-wrap items-center gap-5">
           <Avatar src={avatarUrl} name={displayName || fullName || 'Developer'} size="lg" />
           <div>
             <label className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[#111318] bg-[#F5F7FA] border border-[#E5E7EB] hover:bg-[#E5E7EB] rounded-lg cursor-pointer">
@@ -298,6 +302,21 @@ export function OnboardingPersonalPage() {
               <span>{uploading ? 'Uploading...' : 'Upload Profile Photo'}</span>
               <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleAvatarUpload} className="hidden" />
             </label>
+            {avatarUrl && (
+              <button
+                type="button"
+                disabled={uploading || saving}
+                onClick={() => {
+                  if (avatarUrl !== p?.avatarUrl && avatarUrl.startsWith('/api/storage/avatar/')) {
+                    void apiFetch('/api/uploads/avatar', { method: 'DELETE', body: JSON.stringify({ url: avatarUrl }) }).catch(() => {});
+                  }
+                  setAvatarUrl(null);
+                }}
+                className="mt-2 text-xs font-semibold text-[#DC2626] disabled:opacity-50"
+              >
+                Remove photo
+              </button>
+            )}
             <p className="mt-1.5 text-xs text-[#697386]">PNG, JPEG, or WebP up to 2MB (optional).</p>
           </div>
         </div>

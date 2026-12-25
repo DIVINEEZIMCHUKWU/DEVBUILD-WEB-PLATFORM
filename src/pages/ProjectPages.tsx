@@ -971,14 +971,14 @@ export function TeamsPage() {
   return (
     <AppLayout>
       <div className="space-y-6">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">My Teams &amp; Applications</h1>
             <p className="text-sm text-[#697386]">Manage projects you lead, teams you joined, and application statuses.</p>
           </div>
           <Link
             to="/app/projects/create"
-            className="px-4 py-2 text-sm font-semibold text-white bg-[#1877F2] rounded-lg"
+            className="px-4 py-2 text-sm font-semibold text-white bg-[#1877F2] rounded-lg self-start sm:self-auto whitespace-nowrap"
           >
             New Project
           </Link>
@@ -995,7 +995,7 @@ export function TeamsPage() {
               ) : (
                 <div className="divide-y divide-[#E5E7EB]">
                   {data.createdProjects.map((p) => (
-                    <div key={p.id} className="py-3.5 first:pt-0 last:pb-0 flex items-center justify-between gap-4">
+                    <div key={p.id} className="py-3.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <Link to={`/app/projects/${p.slug}/workspace`} className="text-sm font-bold text-[#111318] hover:text-[#1877F2]">
                           {p.title}
@@ -1024,7 +1024,7 @@ export function TeamsPage() {
               ) : (
                 <div className="divide-y divide-[#E5E7EB]">
                   {data.joinedProjects.map((p) => (
-                    <div key={p.id} className="py-3.5 first:pt-0 last:pb-0 flex items-center justify-between gap-4">
+                    <div key={p.id} className="py-3.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <Link to={`/app/projects/${p.slug}/workspace`} className="text-sm font-bold text-[#111318] hover:text-[#1877F2]">
                           {p.title}
@@ -1052,7 +1052,7 @@ export function TeamsPage() {
               ) : (
                 <div className="divide-y divide-[#E5E7EB]">
                   {data.myApplications.map((a) => (
-                    <div key={a.id} className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-4">
+                    <div key={a.id} className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <Link to={`/app/projects/${a.project_slug}`} className="text-sm font-semibold text-[#111318]">
                           {a.project_title}

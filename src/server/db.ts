@@ -63,6 +63,24 @@ export function initSchema(): void {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS super_admin_mfa (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      secret_ciphertext TEXT NOT NULL,
+      secret_iv TEXT NOT NULL,
+      secret_tag TEXT NOT NULL,
+      enabled_at TEXT,
+      last_used_step INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS super_admin_mfa_recovery_codes (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (user_id, code_hash)
+    );
+
     CREATE TABLE IF NOT EXISTS policy_acceptances (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -967,6 +985,7 @@ export function createNotification(params: {
       project_message: 'messages',
       application_update: 'projects',
       team_membership: 'projects',
+      project_update: 'projects',
       task_assignment: 'tasks',
       task_update: 'tasks',
       milestone_deadline: 'tasks',

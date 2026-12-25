@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { getSupabaseAccessToken } from '../client/api';
 
 export function Avatar({
   src,
@@ -10,6 +11,43 @@ export function Avatar({
   name: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 }) {
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    let objectUrl: string | null = null;
+    const controller = new AbortController();
+    setResolvedSrc(null);
+    setImageFailed(false);
+
+    if (!src) return () => controller.abort();
+    if (!src.startsWith('/api/')) {
+      setResolvedSrc(src);
+      return () => controller.abort();
+    }
+
+    void (async () => {
+      try {
+        const token = await getSupabaseAccessToken();
+        const headers = new Headers();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const response = await fetch(src, { credentials: 'include', headers, signal: controller.signal });
+        if (!response.ok) throw new Error('Avatar is unavailable.');
+        const blob = await response.blob();
+        if (!blob.type.startsWith('image/')) throw new Error('Invalid avatar response.');
+        objectUrl = URL.createObjectURL(blob);
+        setResolvedSrc(objectUrl);
+      } catch {
+        if (!controller.signal.aborted) setImageFailed(true);
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [src]);
+
   const sizes: Record<string, string> = {
     xs: 'w-6 h-6 text-[11px]',
     sm: 'w-8 h-8 text-xs',
@@ -25,12 +63,13 @@ export function Avatar({
     .map((p) => p[0]?.toUpperCase() ?? '')
     .join('');
 
-  if (src) {
+  if (src && resolvedSrc && !imageFailed) {
     return (
       <img
-        src={src}
+        src={resolvedSrc}
         alt={name}
         referrerPolicy="no-referrer"
+        onError={() => setImageFailed(true)}
         className={`${sizes[size]} rounded-full object-cover border border-[#E5E7EB] shrink-0 bg-[#F5F7FA]`}
       />
     );
@@ -41,7 +80,7 @@ export function Avatar({
       className={`${sizes[size]} rounded-full bg-[#1877F2]/10 text-[#1877F2] font-semibold flex items-center justify-center border border-[#1877F2]/20 shrink-0 select-none`}
       aria-label={name}
     >
-      {initials || 'DG'}
+      {initials || 'DB'}
     </div>
   );
 }

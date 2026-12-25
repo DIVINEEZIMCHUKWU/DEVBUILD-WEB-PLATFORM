@@ -16,10 +16,10 @@ import {
   User,
 } from 'lucide-react';
 import { useAuth } from '../client/AuthContext';
+import { DevGuildAssistant } from './DevGuildAssistant';
 import { Avatar } from './ui';
 
-export const DEVBUILD_LOGO_URL =
-  'https://i.ibb.co/WvxVBPR1/Modern-Blue-Architectural-Monogram-1.png';
+export const DEVBUILD_LOGO_URL = '/assets/devbuild-logo.png';
 
 export function BrandLogo({ to = '/' }: { to?: string }) {
   return (
@@ -30,7 +30,11 @@ export function BrandLogo({ to = '/' }: { to?: string }) {
       <img
         src={DEVBUILD_LOGO_URL}
         alt="DEVBUILD logo"
-        className="h-8 w-8 rounded-lg object-contain shrink-0"
+        width={32}
+        height={32}
+        decoding="async"
+        fetchPriority="high"
+        className="h-8 w-8 object-contain shrink-0"
       />
       <span>DEVBUILD</span>
     </Link>
@@ -132,7 +136,7 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setMobileOpen((v) => !v)}
-              className="md:hidden p-2 rounded-lg text-[#111318] hover:bg-[#F5F7FA]"
+              className="md:hidden inline-flex items-center justify-center min-h-11 min-w-11 rounded-lg text-[#111318] hover:bg-[#F5F7FA]"
               aria-label="Toggle navigation menu"
             >
               {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -145,35 +149,42 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
             <Link
               to="/"
               onClick={() => setMobileOpen(false)}
-              className="block py-2 text-sm font-medium text-[#111318]"
+              className="block py-3 text-sm font-medium text-[#111318]"
             >
               Home
             </Link>
             <Link
               to="/about"
               onClick={() => setMobileOpen(false)}
-              className="block py-2 text-sm font-medium text-[#111318]"
+              className="block py-3 text-sm font-medium text-[#111318]"
             >
               About
             </Link>
             <Link
               to="/showcase"
               onClick={() => setMobileOpen(false)}
-              className="block py-2 text-sm font-medium text-[#111318]"
+              className="block py-3 text-sm font-medium text-[#111318]"
             >
               Showcase
             </Link>
             <Link
               to="/community-guidelines"
               onClick={() => setMobileOpen(false)}
-              className="block py-2 text-sm font-medium text-[#111318]"
+              className="block py-3 text-sm font-medium text-[#111318]"
             >
               Community Guidelines
             </Link>
             <Link
+              to="/auth/sign-in"
+              onClick={() => setMobileOpen(false)}
+              className="block py-3 text-sm font-medium text-[#111318]"
+            >
+              Sign In
+            </Link>
+            <Link
               to={ctaTarget}
               onClick={() => setMobileOpen(false)}
-              className="block text-center py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] rounded-lg"
+              className="block text-center py-2.5 px-4 text-sm font-semibold text-white bg-[#1652C8] hover:bg-[#103FA0] rounded-lg"
             >
               {ctaLabel}
             </Link>
@@ -234,12 +245,13 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
               </ul>
             </div>
           </div>
-          <div className="mt-10 pt-6 border-t border-[#E4E7EC] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#5B6472]">
+          <div className="mt-10 pt-6 border-t border-[#E4E7EC] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#5B6472] text-center sm:text-left">
             <span>© {new Date().getFullYear()} DEVBUILD. All rights reserved.</span>
             <span>Built by Comr. Divine Ezimchukwu</span>
           </div>
         </div>
       </footer>
+      <DevGuildAssistant />
     </div>
   );
 }
@@ -466,6 +478,14 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               })}
               <div className="pt-3 mt-3 border-t border-[#E5E7EB] space-y-1">
                 <Link
+                  to="/app/projects/create"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold text-white bg-[#1652C8] hover:bg-[#103FA0] mb-2"
+                >
+                  <FolderKanban className="w-4 h-4" />
+                  <span>New Project</span>
+                </Link>
+                <Link
                   to="/"
                   onClick={() => setMobileMenuOpen(false)}
                   className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-[#697386]"
@@ -530,6 +550,9 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
   const { user, signOut } = useAuth();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const visibleAdminNavItems = user?.role === 'super_admin'
+    ? [{ to: '/admin/super', label: 'Super Admin Home' }, ...adminNavItems]
+    : adminNavItems;
 
   return (
     <div className="min-h-screen bg-[#F5F7FA] text-[#111318] flex">
@@ -544,7 +567,7 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
           </span>
         </div>
         <nav className="flex-1 px-3 py-4 space-y-0.5 overflow-y-auto">
-          {adminNavItems.map((item) => (
+          {visibleAdminNavItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -586,19 +609,21 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
       </aside>
 
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-16 bg-white border-b border-[#E5E7EB] px-4 sm:px-6 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+        <header className="sticky top-0 z-30 h-16 bg-white border-b border-[#E5E7EB] px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 rounded-lg text-[#111318] hover:bg-[#F5F7FA]"
+              className="lg:hidden p-2 rounded-lg text-[#111318] hover:bg-[#F5F7FA] shrink-0"
               aria-label="Open admin menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <span className="text-sm font-semibold text-[#111318]">Platform Governance &amp; Administration</span>
+            <span className="text-sm font-semibold text-[#111318] truncate">
+              Platform Governance &amp; Administration
+            </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             <Link
               to="/app/dashboard"
               className="text-xs font-medium text-[#1877F2] hover:underline whitespace-nowrap"
@@ -615,15 +640,20 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="fixed inset-0 bg-[#111318]/40" onClick={() => setMobileOpen(false)} />
-          <div className="relative w-64 bg-[#111318] text-white h-full flex flex-col z-10">
+          <div className="relative w-64 max-w-[85vw] bg-[#111318] text-white h-full flex flex-col z-10">
             <div className="h-16 px-4 flex items-center justify-between border-b border-white/10">
               <span className="font-bold">DEVBUILD Admin</span>
-              <button type="button" onClick={() => setMobileOpen(false)} className="text-white/70">
+              <button
+                type="button"
+                onClick={() => setMobileOpen(false)}
+                aria-label="Close admin menu"
+                className="p-2 text-white/70 hover:text-white"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-              {adminNavItems.map((item) => (
+              {visibleAdminNavItems.map((item) => (
                 <NavLink
                   key={item.to}
                   to={item.to}
@@ -638,13 +668,33 @@ export function AdminLayout({ children }: { children: React.ReactNode }) {
                   {item.label}
                 </NavLink>
               ))}
-              <Link
-                to="/app/dashboard"
-                onClick={() => setMobileOpen(false)}
-                className="block px-3 py-2 mt-4 rounded-lg text-sm text-white/80 border-t border-white/10 pt-4"
-              >
-                Back to Member App
-              </Link>
+              <div className="mt-4 pt-3 border-t border-white/10 space-y-1">
+                <Link
+                  to="/"
+                  onClick={() => setMobileOpen(false)}
+                  className="block px-3 py-2 rounded-lg text-sm font-medium text-white/70 hover:text-white hover:bg-white/10"
+                >
+                  Home
+                </Link>
+                <Link
+                  to="/app/dashboard"
+                  onClick={() => setMobileOpen(false)}
+                  className="block px-3 py-2 rounded-lg text-sm font-medium text-white/80 hover:text-white hover:bg-white/10"
+                >
+                  Back to Member App
+                </Link>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setMobileOpen(false);
+                    await signOut();
+                    navigate('/');
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium text-red-300 hover:bg-white/10"
+                >
+                  Sign Out
+                </button>
+              </div>
             </nav>
           </div>
         </div>

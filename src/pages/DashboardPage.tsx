@@ -169,7 +169,7 @@ export function DashboardPage() {
             <div className="lg:col-span-8 space-y-6">
               {/* My Active Projects */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">My Active Projects</h2>
                   <div className="flex items-center gap-3 text-xs font-semibold">
                     <Link to="/app/teams" className="text-[#697386] hover:text-[#111318]">
@@ -284,7 +284,7 @@ export function DashboardPage() {
 
               {/* Recommended Projects */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">Recommended Projects</h2>
                   <Link to="/app/projects" className="text-xs font-semibold text-[#1877F2] hover:underline">
                     Explore all →
@@ -316,7 +316,7 @@ export function DashboardPage() {
 
               {/* Recent Discussions */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">Recent Community Discussions</h2>
                   <Link to="/app/discussions" className="text-xs font-semibold text-[#1877F2] hover:underline">
                     View discussions →
@@ -411,7 +411,7 @@ export function DashboardPage() {
 
               {/* Suggested Developers */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">Suggested Developers</h2>
                   <Link to="/app/developers" className="text-xs font-semibold text-[#1877F2] hover:underline">
                     Directory
@@ -443,7 +443,7 @@ export function DashboardPage() {
 
               {/* Recent Conversations */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">Recent Conversations</h2>
                   <Link to="/app/messages" className="text-xs font-semibold text-[#1877F2] hover:underline">
                     Open Inbox
@@ -473,7 +473,7 @@ export function DashboardPage() {
 
               {/* Recent Notifications */}
               <section className="bg-white border border-[#E5E7EB] rounded-xl p-6">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                   <h2 className="text-base font-bold text-[#111318]">Notifications</h2>
                   <Link to="/app/notifications" className="text-xs font-semibold text-[#1877F2] hover:underline">
                     View all

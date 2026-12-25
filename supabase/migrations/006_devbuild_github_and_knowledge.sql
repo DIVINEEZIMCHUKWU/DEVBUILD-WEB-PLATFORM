@@ -5,7 +5,7 @@
 
 -- 1. User GitHub OAuth connections (tokens encrypted server-side ONLY)
 CREATE TABLE IF NOT EXISTS public.github_connections (
-  user_id uuid PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,
+  user_id uuid PRIMARY KEY REFERENCES public.profiles(user_id) ON DELETE CASCADE,
   github_user_id bigint NOT NULL UNIQUE,
   github_username text NOT NULL,
   avatar_url text NOT NULL DEFAULT '',
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS public.project_repositories (
   webhook_status text NOT NULL DEFAULT 'unconfigured',
   last_synced_at timestamptz,
   last_sync_error text NOT NULL DEFAULT '',
-  connected_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  connected_by uuid REFERENCES public.profiles(user_id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -100,7 +100,7 @@ CREATE POLICY "github_activity_member_read"
 CREATE TABLE IF NOT EXISTS public.github_collaborator_invites (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
-  user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  user_id uuid REFERENCES public.profiles(user_id) ON DELETE SET NULL,
   github_username text NOT NULL,
   permission text NOT NULL DEFAULT 'push' CHECK (permission IN ('pull', 'triage', 'push', 'maintain')),
   status text NOT NULL DEFAULT 'invited' CHECK (status IN ('invited', 'accepted', 'revoked', 'failed')),
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS public.knowledge_articles (
   content text NOT NULL,
   status text NOT NULL DEFAULT 'published' CHECK (status IN ('draft', 'published', 'archived')),
   version integer NOT NULL DEFAULT 1,
-  updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  updated_by uuid REFERENCES public.profiles(user_id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
@@ -153,7 +153,7 @@ CREATE TABLE IF NOT EXISTS public.knowledge_article_versions (
   category text NOT NULL,
   content text NOT NULL,
   status text NOT NULL,
-  edited_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  edited_by uuid REFERENCES public.profiles(user_id) ON DELETE SET NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -162,7 +162,7 @@ ALTER TABLE public.knowledge_article_versions ENABLE ROW LEVEL SECURITY;
 -- 6. AI Assistant query logs, unanswered questions & feedback
 CREATE TABLE IF NOT EXISTS public.assistant_query_logs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  user_id uuid REFERENCES public.profiles(user_id) ON DELETE SET NULL,
   question text NOT NULL,
   answer_preview text NOT NULL DEFAULT '',
   matched_article_ids jsonb NOT NULL DEFAULT '[]'::jsonb,

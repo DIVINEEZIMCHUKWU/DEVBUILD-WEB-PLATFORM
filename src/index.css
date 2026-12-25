@@ -26,6 +26,7 @@
     font-family: var(--font-sans);
     color: #0F141C;
     background-color: #FFFFFF;
+    overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }

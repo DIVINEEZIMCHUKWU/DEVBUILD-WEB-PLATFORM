@@ -20,25 +20,25 @@ const STARTER_PROMPTS = [
   'Can I showcase a completed project?',
 ];
 
+function cleanAssistantReply(content: string): string {
+  return content
+    .replace(/^\s*\*\s+/gm, '• ')
+    .replace(/\*{1,2}([^*\n]+)\*{1,2}/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2');
+}
+
 function BrandEmblem({ size = 28 }: { size?: number }) {
   return (
-    <span
-      className="relative inline-flex items-center justify-center rounded-lg overflow-hidden shrink-0 bg-[#1652C8]"
+    <img
+      src="/assets/devbuild-logo.png"
+      alt=""
+      width={size}
+      height={size}
+      decoding="async"
+      className="object-contain shrink-0"
       style={{ width: size, height: size }}
-      aria-hidden="true"
-    >
-      <svg
-        width={Math.round(size * 0.6)}
-        height={Math.round(size * 0.6)}
-        viewBox="0 0 20 20"
-        fill="none"
-      >
-        <rect x="2.5" y="2.5" width="6.5" height="6.5" rx="1.5" stroke="#FFFFFF" strokeWidth="1.8" />
-        <rect x="11" y="11" width="6.5" height="6.5" rx="1.5" stroke="#FFFFFF" strokeWidth="1.8" />
-        <circle cx="14.25" cy="5.75" r="2.1" fill="#E86C17" />
-        <circle cx="5.75" cy="14.25" r="2.1" fill="#FFFFFF" fillOpacity="0.8" />
-      </svg>
-    </span>
+    />
   );
 }
 
@@ -53,6 +53,47 @@ export function DevGuildAssistant() {
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const launcherRef = useRef<HTMLButtonElement | null>(null);
+  const [footerOffset, setFooterOffset] = useState(0);
+
+  // Lift the closed pill above the footer, and keep it inside the viewport.
+  useEffect(() => {
+    let rafId = 0;
+    const updateOffset = () => {
+      const footer = document.querySelector('footer');
+      if (!footer) {
+        setFooterOffset(0);
+        return;
+      }
+      const rect = footer.getBoundingClientRect();
+      const overlap = Math.max(0, Math.ceil(window.innerHeight - rect.top));
+      const safeBottom = 16;
+      const pillHeight = launcherRef.current?.offsetHeight ?? 44;
+      const maxBottom = Math.max(safeBottom, window.innerHeight - pillHeight - 8);
+      const bottom = Math.min(safeBottom + overlap, maxBottom);
+      setFooterOffset(Math.max(0, bottom - safeBottom));
+    };
+    const schedule = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        updateOffset();
+      });
+    };
+
+    updateOffset();
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null;
+    if (observer) observer.observe(document.body);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      observer?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     apiFetch<{ configured: boolean; maxMessageLength: number }>('/api/assistant/status')
@@ -181,12 +222,20 @@ export function DevGuildAssistant() {
   };
 
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end gap-3">
+    <div
+      className="fixed z-50 flex flex-col items-end gap-3 transition-[bottom] duration-150 ease-out"
+      style={{
+        bottom: open
+          ? 'max(1rem, env(safe-area-inset-bottom))'
+          : `calc(max(1rem, env(safe-area-inset-bottom)) + ${footerOffset}px)`,
+        right: 'max(1rem, env(safe-area-inset-right))',
+      }}
+    >
       {open && (
         <section
           role="dialog"
           aria-label="DEVBUILD Guide"
-          className="w-[calc(100vw-2.5rem)] sm:w-[400px] max-h-[min(600px,calc(100vh-6rem))] flex flex-col rounded-2xl border border-[#E4E7EC] bg-white/95 backdrop-blur-xl shadow-[0_24px_64px_rgba(15,20,28,0.14)] overflow-hidden"
+          className="w-[calc(100vw-2rem)] sm:w-[400px] max-h-[min(600px,calc(100dvh-2rem-env(safe-area-inset-bottom)))] flex flex-col rounded-2xl border border-[#E4E7EC] bg-white/95 backdrop-blur-xl shadow-[0_24px_64px_rgba(15,20,28,0.14)] overflow-hidden"
         >
           {/* Header */}
           <div className="px-4 py-3.5 border-b border-[#E4E7EC] bg-white/80 flex items-center justify-between gap-3">
@@ -269,7 +318,7 @@ export function DevGuildAssistant() {
                         : 'bg-[#F4F6F9] text-[#0F141C] border border-[#E4E7EC] rounded-bl-sm'
                     }`}
                   >
-                    {m.content}
+                    {m.role === 'assistant' ? cleanAssistantReply(m.content) : m.content}
                   </div>
 
                   {m.role === 'assistant' && (
@@ -369,20 +418,21 @@ export function DevGuildAssistant() {
         </section>
       )}
 
-      {/* Refined Floating Launcher */}
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={open ? 'Close DEVBUILD Guide' : 'Open DEVBUILD Guide'}
-        className="group inline-flex items-center gap-2.5 pl-2.5 pr-4 py-2 rounded-full bg-[#0F141C] hover:bg-[#1B2432] text-white border border-white/10 shadow-[0_12px_32px_rgba(15,20,28,0.22)] transition-all"
-      >
-        <BrandEmblem size={26} />
-        <span className="text-xs sm:text-sm font-semibold whitespace-nowrap">
-          {open ? 'Hide Guide' : 'Ask DEVBUILD'}
-        </span>
-        {!open && <MessageCircle className="w-3.5 h-3.5 text-[#E86C17] shrink-0" />}
-      </button>
+      {/* Refined Floating Launcher (hidden while drawer is open so mobile height stays clean) */}
+      {!open && (
+        <button
+          ref={launcherRef}
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-expanded={open}
+          aria-label="Open DEVBUILD Guide"
+          className="group inline-flex items-center gap-2.5 pl-2.5 pr-4 py-2 rounded-full bg-[#0F141C] hover:bg-[#1B2432] text-white border border-white/10 shadow-[0_12px_32px_rgba(15,20,28,0.22)] transition-all"
+        >
+          <BrandEmblem size={26} />
+          <span className="text-xs sm:text-sm font-semibold whitespace-nowrap">Ask DEVBUILD</span>
+          <MessageCircle className="w-3.5 h-3.5 text-[#E86C17] shrink-0" />
+        </button>
+      )}
     </div>
   );
 }

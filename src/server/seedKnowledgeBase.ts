@@ -29,7 +29,7 @@ export const VERIFIED_KNOWLEDGE_SEED: KnowledgeSeedArticle[] = [
     title: 'Registration Process',
     category: 'Authentication & Onboarding',
     content:
-      'Anyone who complies with the Community Guidelines can register for DEVBUILD from /auth/sign-in. Registration supports Google OAuth through Supabase Authentication (when configured) as well as email/password account access and password recovery. DEVBUILD has no mandatory university or institutional affiliation requirement.',
+      'Anyone who complies with the Community Guidelines can register for DEVBUILD from /auth/sign-in. Registration supports Google OAuth through Supabase Authentication (when configured) as well as email/password account access. Self-service password recovery via email is not yet implemented—signed-in members can update their password in Account Settings (/app/settings). DEVBUILD has no mandatory university or institutional affiliation requirement.',
   },
   {
     slug: 'authentication-and-onboarding',
@@ -106,7 +106,7 @@ export const VERIFIED_KNOWLEDGE_SEED: KnowledgeSeedArticle[] = [
     title: 'Connecting a GitHub Account',
     category: 'GitHub Integration',
     content:
-      'Members can securely connect or disconnect their GitHub account in Account Settings (/app/settings) via GitHub OAuth when GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are configured on the server. OAuth tokens are encrypted server-side using AES-256-GCM and are never exposed to the browser, local storage, or public database queries.',
+      'Members can securely connect or disconnect their GitHub account in Account Settings (/app/settings) via GitHub OAuth when APP_URL, GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET are configured on the server. OAuth tokens are encrypted server-side using AES-256-GCM and are never exposed to the browser, local storage, or public database queries.',
   },
   {
     slug: 'repository-creation-and-connection',
@@ -183,6 +183,6 @@ export const VERIFIED_KNOWLEDGE_SEED: KnowledgeSeedArticle[] = [
     title: 'Known Platform Limitations',
     category: 'General',
     content:
-      'DEVBUILD intentionally does NOT include a built-in code editor, video conferencing, job marketplace, paid subscriptions, payment processing, cryptocurrency/tokens, or automated member ranking by commit count. GitHub OAuth and live repository syncing require GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to be configured in the server environment. The AI Assistant requires GEMINI_API_KEY on the server. When any integration is unconfigured, DEVBUILD displays an honest status message rather than simulated data.',
+      'DEVBUILD intentionally does NOT include a built-in code editor, video conferencing, job marketplace, paid subscriptions, payment processing, cryptocurrency/tokens, self-service password reset, or automated member ranking by commit count. GitHub OAuth and live repository syncing require APP_URL, GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET to be configured in the server environment. The AI Assistant requires GEMINI_API_KEY on the server. When any integration is unconfigured, DEVBUILD displays an honest status message rather than simulated data.',
   },
 ];

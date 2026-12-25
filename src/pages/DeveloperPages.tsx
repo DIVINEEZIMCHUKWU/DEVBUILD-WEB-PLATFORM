@@ -485,7 +485,7 @@ export function DeveloperDiscoveryPage() {
       {/* Invite to Project Modal */}
       {inviteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
-          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-6">
+          <div className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-6">
             <h2 className="text-lg font-bold text-[#111318]">Invite {inviteTarget.displayName}</h2>
             <p className="mt-1 text-xs text-[#697386]">Select one of your projects to send a collaboration invitation.</p>
             <select
@@ -544,6 +544,7 @@ export function DeveloperProfilePage() {
       specialisation: string;
       areasOfInterest: string[];
       preferredCategories: string[];
+      professionalInterests: string[];
       availability: string;
       collaborationArrangement: string;
       projectIntent: string;
@@ -629,13 +630,17 @@ export function DeveloperProfilePage() {
                   <div>
                     <h1 className="text-2xl font-bold text-[#111318]">{data.profile.fullName || data.profile.displayName}</h1>
                     <p className="text-sm text-[#697386]">
-                      @{data.profile.username} · {data.profile.specialisation || data.profile.experienceLevel}
+                      @{data.profile.username}
+                      {[data.profile.specialisation, data.profile.experienceLevel].filter(Boolean).length > 0
+                        ? ` · ${[data.profile.specialisation, data.profile.experienceLevel].filter(Boolean).join(' · ')}`
+                        : ''}
                     </p>
                     <p className="text-xs text-[#697386] mt-1">
                       {data.profile.isIndependent
                         ? 'Independent Developer'
-                        : data.profile.institutionName || 'Institution Hidden'}
+                        : data.profile.institutionName || 'Institution not specified'}
                       {data.profile.programmeName ? ` · ${data.profile.programmeName}` : ''}
+                      {data.profile.academicLevel ? ` · ${data.profile.academicLevel}` : ''}
                       {data.profile.institutionVerified ? ' · Verified Member' : ''}
                       {data.profile.city || data.profile.country
                         ? ` · ${[data.profile.city, data.profile.country].filter(Boolean).join(', ')}`
@@ -735,6 +740,41 @@ export function DeveloperProfilePage() {
               )}
             </div>
 
+            {(data.profile.areasOfInterest.length > 0 ||
+              data.profile.preferredCategories.length > 0 ||
+              data.profile.professionalInterests.length > 0 ||
+              data.profile.achievements.length > 0) && (
+              <div className="bg-white border border-[#E5E7EB] rounded-2xl p-6 space-y-5">
+                <h2 className="text-base font-bold text-[#111318]">Interests &amp; Achievements</h2>
+                {[
+                  ['Areas of interest', data.profile.areasOfInterest],
+                  ['Preferred project categories', data.profile.preferredCategories],
+                  ['Professional interests', data.profile.professionalInterests],
+                ].map(([label, values]) =>
+                  Array.isArray(values) && values.length > 0 ? (
+                    <div key={String(label)}>
+                      <h3 className="mb-2 text-xs font-semibold text-[#697386]">{String(label)}</h3>
+                      <div className="flex flex-wrap gap-2">
+                        {values.map((value) => (
+                          <span key={value} className="rounded-full bg-[#F5F7FA] px-3 py-1 text-xs text-[#111318]">
+                            {value}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null,
+                )}
+                {data.profile.achievements.length > 0 && (
+                  <div>
+                    <h3 className="mb-2 text-xs font-semibold text-[#697386]">Achievements</h3>
+                    <ul className="list-inside list-disc space-y-1 text-sm text-[#111318]">
+                      {data.profile.achievements.map((achievement) => <li key={achievement}>{achievement}</li>)}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Technical Skills */}
             <div className="bg-white border border-[#E5E7EB] rounded-2xl p-6">
               <h2 className="text-base font-bold text-[#111318] mb-4">Technical Skills &amp; Proficiency</h2>
@@ -811,7 +851,7 @@ export function DeveloperProfilePage() {
 
       {showReport && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
-          <form onSubmit={handleReport} className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full p-6">
+          <form onSubmit={handleReport} className="bg-white border border-[#E5E7EB] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-6">
             <h2 className="text-lg font-bold text-[#111318]">Report Member</h2>
             <textarea
               required
@@ -843,12 +883,14 @@ export function DeveloperProfilePage() {
 export function OwnProfilePage() {
   const { user, setUser } = useAuth();
   const p = user?.profile;
+  const [username, setUsername] = useState(p?.username || '');
   const [fullName, setFullName] = useState(p?.fullName || '');
   const [displayName, setDisplayName] = useState(p?.displayName || '');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(p?.avatarUrl || null);
   const [country, setCountry] = useState(p?.country || '');
   const [city, setCity] = useState(p?.city || '');
   const [bio, setBio] = useState(p?.bio || '');
+  const [areasOfInterestText, setAreasOfInterestText] = useState((p?.areasOfInterest || []).join(', '));
   const [specialisation, setSpecialisation] = useState(p?.specialisation || '');
   const [experienceLevel, setExperienceLevel] = useState(p?.experienceLevel || EXPERIENCE_LEVELS[0]);
   const [availability, setAvailability] = useState(p?.availability || AVAILABILITY_OPTIONS[0]);
@@ -878,6 +920,7 @@ export function OwnProfilePage() {
   const [verCustomSchool, setVerCustomSchool] = useState('');
   const [verEmail, setVerEmail] = useState('');
   const [saving, setSaving] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -888,17 +931,56 @@ export function OwnProfilePage() {
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.currentTarget.value = '';
     if (!file) return;
+    setUploading(true);
+    setError(null);
     try {
       const payload = await fileToBase64Image(file);
       const res = await apiFetch<{ url: string }>('/api/uploads/image', {
         method: 'POST',
         body: JSON.stringify({ ...payload, purpose: 'avatar' }),
       });
+      if (avatarUrl && avatarUrl !== p?.avatarUrl && avatarUrl.startsWith('/api/storage/avatar/')) {
+        void apiFetch('/api/uploads/avatar', { method: 'DELETE', body: JSON.stringify({ url: avatarUrl }) }).catch(() => {});
+      }
       setAvatarUrl(res.url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Photo upload failed.');
+    } finally {
+      setUploading(false);
     }
+  };
+
+  const cancelProfileChanges = async () => {
+    if (avatarUrl && avatarUrl !== p?.avatarUrl && avatarUrl.startsWith('/api/storage/avatar/')) {
+      await apiFetch('/api/uploads/avatar', { method: 'DELETE', body: JSON.stringify({ url: avatarUrl }) }).catch(() => {});
+    }
+    setFullName(p?.fullName || '');
+    setUsername(p?.username || '');
+    setDisplayName(p?.displayName || '');
+    setAvatarUrl(p?.avatarUrl || null);
+    setCountry(p?.country || '');
+    setCity(p?.city || '');
+    setBio(p?.bio || '');
+    setAreasOfInterestText((p?.areasOfInterest || []).join(', '));
+    setSpecialisation(p?.specialisation || '');
+    setExperienceLevel(p?.experienceLevel || EXPERIENCE_LEVELS[0]);
+    setAvailability(p?.availability || AVAILABILITY_OPTIONS[0]);
+    setCollaborationArrangement(p?.collaborationArrangement || COLLABORATION_ARRANGEMENTS[0]);
+    setProjectIntent(p?.projectIntent || 'both');
+    setGithubUrl(p?.githubUrl || '');
+    setLinkedinUrl(p?.linkedinUrl || '');
+    setPortfolioUrl(p?.portfolioUrl || '');
+    setAchievementsText((p?.achievements || []).join('\n'));
+    setSelectedSkills((p?.skills || []).map((s) => ({
+      skillId: s.skillId,
+      skillName: s.skillName,
+      proficiency: s.proficiency,
+      experienceType: s.experienceType,
+    })));
+    setError(null);
+    setMsg(null);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -915,12 +997,15 @@ export function OwnProfilePage() {
       const res = await apiFetch<{ user: AuthenticatedUser }>('/api/profile', {
         method: 'PUT',
         body: JSON.stringify({
+          // Avoid re-validating legacy usernames unless the member actually edits them.
+          username: username.trim() === (p?.username || '') ? undefined : username.trim(),
           fullName,
           displayName,
           avatarUrl,
           country,
           city,
           bio,
+          areasOfInterest: areasOfInterestText.split(',').map((item) => item.trim()).filter(Boolean),
           specialisation,
           experienceLevel,
           availability,
@@ -995,7 +1080,7 @@ export function OwnProfilePage() {
   return (
     <AppLayout>
       <div className="max-w-4xl mx-auto space-y-6">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold text-[#111318]">My Developer Profile</h1>
             <p className="text-sm text-[#697386]">Manage your public member identity, skills, and achievements.</p>
@@ -1003,7 +1088,7 @@ export function OwnProfilePage() {
           {p && (
             <Link
               to={`/app/developers/${p.username}`}
-              className="px-4 py-2 text-xs font-semibold text-[#1877F2] bg-[#1877F2]/10 rounded-lg"
+              className="px-4 py-2 text-xs font-semibold text-[#1877F2] bg-[#1877F2]/10 rounded-lg self-start sm:self-auto whitespace-nowrap"
             >
               View Public Member Card
             </Link>
@@ -1014,16 +1099,29 @@ export function OwnProfilePage() {
         <SuccessBanner message={msg} onDismiss={() => setMsg(null)} />
 
         <form onSubmit={handleSave} className="bg-white border border-[#E5E7EB] rounded-2xl p-6 space-y-6">
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4">
             <Avatar src={avatarUrl} name={displayName} size="lg" />
             <label className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-[#F5F7FA] border border-[#E5E7EB] rounded-lg cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
-              <span>Change Photo</span>
-              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handlePhotoUpload} className="hidden" />
+              <span>{uploading ? 'Uploading...' : 'Change Photo'}</span>
+              <input type="file" accept="image/png,image/jpeg,image/webp" disabled={uploading} onChange={handlePhotoUpload} className="hidden" />
             </label>
+            {avatarUrl && (
+              <button type="button" disabled={uploading} onClick={() => setAvatarUrl(null)} className="text-xs font-semibold text-[#DC2626] disabled:opacity-50">
+                Remove photo
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold mb-1">Username</label>
+              <div className="flex items-center rounded-lg border border-[#E5E7EB] px-3.5">
+                <span className="text-sm text-[#697386]">@</span>
+                <input type="text" required minLength={3} maxLength={24} pattern="[A-Za-z0-9_]+" value={username} onChange={(e) => setUsername(e.target.value)} className="w-full px-2 py-2 text-sm outline-none" />
+              </div>
+              <p className="mt-1 text-[11px] text-[#697386]">Letters, numbers and underscores; must be unique.</p>
+            </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Full Name</label>
               <input
@@ -1075,9 +1173,15 @@ export function OwnProfilePage() {
             />
           </div>
 
+          <div>
+            <label className="block text-xs font-semibold mb-1">Professional Interests</label>
+            <input type="text" value={areasOfInterestText} onChange={(e) => setAreasOfInterestText(e.target.value)} placeholder="AI, open source, fintech" className="w-full px-3.5 py-2 text-sm border border-[#E5E7EB] rounded-lg" />
+            <p className="mt-1 text-[11px] text-[#697386]">Separate interests with commas.</p>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
-              <label className="block text-xs font-semibold mb-1">Specialisation</label>
+              <label className="block text-xs font-semibold mb-1">Professional Headline</label>
               <input
                 type="text"
                 value={specialisation}
@@ -1248,10 +1352,13 @@ export function OwnProfilePage() {
             />
           </div>
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap justify-end gap-3">
+            <button type="button" disabled={saving || uploading} onClick={() => void cancelProfileChanges()} className="px-5 py-2.5 text-sm font-semibold text-[#5B6472] border border-[#E4E7EC] hover:bg-[#F4F6F9] rounded-lg disabled:opacity-50">
+              Cancel changes
+            </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || uploading}
               className="px-6 py-2.5 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] rounded-lg"
             >
               {saving ? 'Saving...' : 'Save Profile'}
@@ -1351,9 +1458,6 @@ export function SettingsPage() {
   const navigate = useNavigate();
   const p = user?.profile;
 
-  const [showLocation, setShowLocation] = useState(p?.showLocation ?? true);
-  const [showInstitution, setShowInstitution] = useState(p?.showInstitution ?? true);
-  const [showLinks, setShowLinks] = useState(p?.showLinks ?? true);
   const [allowDirectMessages, setAllowDirectMessages] = useState<'everyone' | 'connections_only'>(
     p?.allowDirectMessages ?? 'everyone',
   );
@@ -1370,7 +1474,7 @@ export function SettingsPage() {
     try {
       const res = await apiFetch<{ user: AuthenticatedUser }>('/api/settings/privacy', {
         method: 'PUT',
-        body: JSON.stringify({ showLocation, showInstitution, showLinks, allowDirectMessages }),
+        body: JSON.stringify({ showLocation: true, showInstitution: true, showLinks: true, allowDirectMessages }),
       });
       setUser(res.user);
       setMsg('Privacy settings saved.');
@@ -1416,19 +1520,10 @@ export function SettingsPage() {
         <GitHubAccountCard />
 
         <form onSubmit={savePrivacy} className="bg-white border border-[#E4E7EC] rounded-2xl p-6 space-y-4">
-          <h2 className="text-base font-bold text-[#111318]">Profile Privacy</h2>
-          <label className="flex items-center gap-3 text-sm text-[#111318]">
-            <input type="checkbox" checked={showLocation} onChange={(e) => setShowLocation(e.target.checked)} />
-            <span>Display city and country on my developer profile</span>
-          </label>
-          <label className="flex items-center gap-3 text-sm text-[#111318]">
-            <input type="checkbox" checked={showInstitution} onChange={(e) => setShowInstitution(e.target.checked)} />
-            <span>Display institution and academic programme on my profile</span>
-          </label>
-          <label className="flex items-center gap-3 text-sm text-[#111318]">
-            <input type="checkbox" checked={showLinks} onChange={(e) => setShowLinks(e.target.checked)} />
-            <span>Display GitHub, LinkedIn, and portfolio links</span>
-          </label>
+          <h2 className="text-base font-bold text-[#111318]">Member Profile Visibility</h2>
+          <p className="text-sm text-[#697386]">
+            Profile details you add, including your location, institution, skills, and professional links, are visible to signed-in active DEVBUILD members. Your account email, authentication details, and private messages remain private.
+          </p>
           <div>
             <label className="block text-xs font-semibold text-[#111318] mb-1">Direct Messaging Permissions</label>
             <select
@@ -1449,7 +1544,8 @@ export function SettingsPage() {
 
         <form onSubmit={updatePassword} className="bg-white border border-[#E5E7EB] rounded-2xl p-6 space-y-4">
           <h2 className="text-base font-bold text-[#111318]">Password &amp; Access Recovery</h2>
-          {user?.authProvider === 'email' && (
+          {user?.authProvider === 'email' ? (
+            <>
             <div>
               <label className="block text-xs font-semibold mb-1">Current Password</label>
               <input
@@ -1459,26 +1555,29 @@ export function SettingsPage() {
                 className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">New Password (min 8 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end">
+              <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#111318] rounded-lg">
+                Update Password
+              </button>
+            </div>
+            </>
+          ) : (
+            <p className="text-sm text-[#697386]">This account uses Google sign-in. Manage its password through your Google account.</p>
           )}
-          <div>
-            <label className="block text-xs font-semibold mb-1">New Password (min 8 chars)</label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg"
-            />
-          </div>
-          <div className="flex justify-end">
-            <button type="submit" className="px-5 py-2 text-sm font-semibold text-white bg-[#111318] rounded-lg">
-              Update Password
-            </button>
-          </div>
         </form>
 
-        <div className="bg-white border border-[#FECACA] rounded-2xl p-6 flex items-center justify-between gap-4">
+        <div className="bg-white border border-[#FECACA] rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-bold text-[#DC2626]">Deactivate Account</h2>
             <p className="text-xs text-[#697386]">
@@ -1568,6 +1667,16 @@ export function NotificationsPage() {
     await refreshUnreadCount();
   };
 
+  const deleteNotification = async (id: string) => {
+    try {
+      await apiFetch(`/api/notifications/${id}`, { method: 'DELETE' });
+      setNotifications((previous) => previous.filter((notification) => notification.id !== id));
+      await refreshUnreadCount();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Could not delete this notification.');
+    }
+  };
+
   const savePrefs = async () => {
     await apiFetch('/api/notifications/preferences', {
       method: 'PUT',
@@ -1619,15 +1728,20 @@ export function NotificationsPage() {
                       <p className="text-xs text-[#697386] mt-0.5">{n.body}</p>
                       <span className="text-[11px] text-[#697386] mt-1 block">{formatRelativeDate(n.createdAt)}</span>
                     </div>
-                    {!n.isRead && (
-                      <button
-                        type="button"
-                        onClick={() => markRead(n.id)}
-                        className="text-xs font-semibold text-[#1877F2] whitespace-nowrap"
-                      >
-                        Mark read
+                    <div className="flex shrink-0 flex-col items-end gap-2">
+                      {!n.isRead && (
+                        <button
+                          type="button"
+                          onClick={() => markRead(n.id)}
+                          className="text-xs font-semibold text-[#1877F2] whitespace-nowrap"
+                        >
+                          Mark read
+                        </button>
+                      )}
+                      <button type="button" onClick={() => void deleteNotification(n.id)} className="text-xs font-semibold text-[#DC2626] whitespace-nowrap">
+                        Delete
                       </button>
-                    )}
+                    </div>
                   </div>
                 ))}
               </div>

@@ -210,7 +210,7 @@ export function GitHubAccountCard() {
             <p className="text-xs text-[#5B6472]">
               {status?.configured
                 ? 'Access tokens are encrypted and stored strictly server-side. They are never exposed to the browser.'
-                : 'Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in Settings > Secrets to enable GitHub OAuth.'}
+                : 'Add APP_URL, GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET in your server environment to enable GitHub OAuth.'}
             </p>
           </div>
           <button

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   CheckCircle2,
   Download,
@@ -10,7 +10,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, ApiError } from '../client/api';
+import { apiFetch, ApiError, getSupabaseAccessToken } from '../client/api';
 import { useAuth } from '../client/AuthContext';
 import { AdminLayout } from '../components/Layouts';
 import {
@@ -24,6 +24,7 @@ import {
   formatRelativeDate,
 } from '../components/ui';
 import { PROJECT_CATEGORIES } from '../shared/types';
+import { supabase } from '../lib/supabase';
 
 // ==================== SHARED MINI BAR CHART (LIVE DB DATA) ====================
 
@@ -198,7 +199,7 @@ export function AdminOverviewPage() {
           <LoadingSkeleton rows={4} />
         ) : (
           <>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
               {kpiCards.map((k) => (
                 <Link
                   key={k.label}
@@ -233,6 +234,438 @@ export function AdminOverviewPage() {
                 color="#F27A21"
               />
             </div>
+          </>
+        )}
+      </div>
+    </AdminLayout>
+  );
+}
+
+interface SuperAdminShowcaseEntry {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  status: string;
+  submitter_name: string;
+}
+
+interface SuperAdminDiscussion {
+  id: string;
+  title: string;
+  created_at: string;
+  category: string;
+  author_name: string;
+  comment_count: number;
+}
+
+interface SuperAdminConversation {
+  id: string;
+  type: string;
+  label: string;
+  member_count: number;
+  message_count: number;
+  last_activity: string;
+}
+
+interface SuperAdminDashboardResponse {
+  kpis: {
+    totalUsers: number;
+    activeMembers: number;
+    totalProjects: number;
+    pendingReports: number;
+    pendingShowcase: number;
+    publishedShowcase: number;
+    communityDiscussions: number;
+    totalConversations: number;
+    directConversations: number;
+    groupConversations: number;
+    projectConversations: number;
+    totalMessages: number;
+  };
+  pendingShowcase: SuperAdminShowcaseEntry[];
+  recentDiscussions: SuperAdminDiscussion[];
+  recentConversations: SuperAdminConversation[];
+}
+
+export function SuperAdminEntryPage() {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
+  return user?.role === 'super_admin' ? <SuperAdminMfaGate /> : <SuperAdminLoginPage />;
+}
+
+function SuperAdminMfaGate() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    void apiFetch<{ enabled: boolean }>('/api/admin/super-mfa/status')
+      .then((result) => setEnabled(result.enabled))
+      .catch((err) => setError(err instanceof ApiError ? err.message : 'Unable to check two-factor setup.'));
+  }, []);
+  if (error) return <div className="mx-auto max-w-xl p-6"><ErrorBanner message={error} onDismiss={() => setError(null)} /></div>;
+  if (enabled === null) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
+  return enabled ? <SuperAdminDashboardPage /> : <SuperAdminMfaSetup />;
+}
+
+function SuperAdminMfaSetup() {
+  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [complete, setComplete] = useState(false);
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    void apiFetch<{ secret: string; otpauthUrl: string }>('/api/admin/super-mfa/setup', { method: 'POST', body: '{}' })
+      .then(setSetup)
+      .catch((err) => setError(err instanceof ApiError ? err.message : 'Unable to start two-factor setup.'));
+  }, []);
+
+  const verify = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await apiFetch<{ recoveryCodes: string[] }>('/api/admin/super-mfa/verify', { method: 'POST', body: JSON.stringify({ code }) });
+      setRecoveryCodes(result.recoveryCodes);
+      setComplete(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to verify the authenticator code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (complete) {
+    return (
+      <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
+        <Card className="mx-auto max-w-lg space-y-4 p-6 sm:p-8">
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Setup complete</p>
+          <h1 className="text-2xl font-bold text-[#111318]">Save your recovery codes</h1>
+          <p className="text-sm text-[#697386]">Each code works once if you lose your authenticator. They will not be shown again.</p>
+          <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3">
+            {(recoveryCodes || []).map((recoveryCode) => <code key={recoveryCode} className="font-mono text-sm text-[#111318]">{recoveryCode}</code>)}
+          </div>
+          <button type="button" onClick={() => window.location.reload()} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white">I saved my codes · Open dashboard</button>
+        </Card>
+      </div>
+    );
+  }
+  return (
+    <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
+      <Card className="mx-auto max-w-lg space-y-4 p-6 sm:p-8">
+        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin Security</p>
+        <h1 className="text-2xl font-bold text-[#111318]">Set up two-factor authentication</h1>
+        <p className="text-sm text-[#697386]">Add this secret to an authenticator app, set your device time to automatic, then enter its current six-digit code. If the code changes while you are typing, use the new one.</p>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        {setup ? (
+          <>
+            <a href={setup.otpauthUrl} className="inline-flex rounded-lg bg-[#111318] px-4 py-2 text-sm font-semibold text-white">Open authenticator app</a>
+            <div className="rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3">
+              <p className="text-xs font-semibold text-[#697386]">Manual setup key</p>
+              <code className="mt-1 block break-all text-sm font-semibold text-[#111318]">{setup.secret}</code>
+            </div>
+            <form onSubmit={verify} className="space-y-3">
+              <label htmlFor="super-admin-totp" className="block text-xs font-semibold text-[#111318]">Authenticator code</label>
+              <input id="super-admin-totp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))} className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm" />
+              <button type="submit" disabled={busy || code.length !== 6} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Verifying…' : 'Verify and enable'}</button>
+            </form>
+          </>
+        ) : !error ? <LoadingSkeleton rows={2} /> : null}
+      </Card>
+    </div>
+  );
+}
+
+function SuperAdminLoginPage() {
+  const { setUser } = useAuth();
+  const navigate = useNavigate();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [otp, setOtp] = useState('');
+  const [otpRequired, setOtpRequired] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const response = await apiFetch<{ user: import('../shared/types').AuthenticatedUser }>('/api/admin/super-login', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim(), password, ...(otp ? { otp } : {}) }),
+      });
+      // Super-admin local sessions are authoritative for platform roles.
+      if (supabase) await supabase.auth.signOut();
+      setPassword('');
+      setOtp('');
+      setUser(response.user);
+      navigate('/admin/super', { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'MFA_REQUIRED') setOtpRequired(true);
+      setError(err instanceof ApiError ? err.message : 'Super-admin sign-in failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
+      <div className="mx-auto max-w-md rounded-2xl border border-[#E5E7EB] bg-white p-6 shadow-sm sm:p-8">
+        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">DEVBUILD</p>
+        <h1 className="mt-2 text-2xl font-bold text-[#111318]">Super Admin Sign In</h1>
+        <p className="mt-2 text-sm text-[#697386]">
+          Sign in with the configured super-admin email. First-time setup is available only on the local development origin.
+        </p>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        <form onSubmit={submit} className="mt-5 space-y-4">
+          <div>
+            <label htmlFor="super-admin-email" className="mb-1.5 block text-xs font-semibold text-[#111318]">Super Admin Email</label>
+            <input
+              id="super-admin-email"
+              type="email"
+              required
+              autoComplete="username"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm"
+            />
+          </div>
+          {otpRequired && (
+            <div>
+              <label htmlFor="super-admin-otp" className="mb-1.5 block text-xs font-semibold text-[#111318]">Authenticator code</label>
+              <input id="super-admin-otp" autoComplete="one-time-code" placeholder="6-digit code or recovery code" maxLength={16} required value={otp} onChange={(event) => setOtp(event.target.value.replace(/[^a-fA-F0-9]/g, '').slice(0, 16))} className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm" />
+              <p className="mt-1 text-xs text-[#697386]">Codes refresh every 30 seconds. If you just enabled 2FA, wait for a fresh code before signing in again.</p>
+            </div>
+          )}
+          <div>
+            <label htmlFor="super-admin-password" className="mb-1.5 block text-xs font-semibold text-[#111318]">Super Admin Password</label>
+            <div className="relative">
+              <input
+                id="super-admin-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                minLength={12}
+                maxLength={128}
+                autoComplete="current-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                className="w-full rounded-lg border border-[#E5E7EB] py-2.5 pl-3.5 pr-11 text-sm"
+              />
+              <button
+                type="button"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword((visible) => !visible)}
+                className="absolute inset-y-0 right-0 flex items-center px-3 text-[#697386] hover:text-[#111318]"
+              >
+                {showPassword ? <EyeOff aria-hidden="true" className="h-4 w-4" /> : <Eye aria-hidden="true" className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+          <button type="submit" disabled={busy} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#242A35] disabled:opacity-50">
+            {busy ? 'Signing in…' : 'Sign in to Super Admin'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Super-admin command center built on the existing platform controls and review APIs. */
+export function SuperAdminDashboardPage() {
+  const [data, setData] = useState<SuperAdminDashboardResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setData(await apiFetch<SuperAdminDashboardResponse>('/api/admin/super-dashboard'));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to load super-admin dashboard data.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const refreshTimer = window.setInterval(() => void load(), 15_000);
+    return () => window.clearInterval(refreshTimer);
+  }, [load]);
+
+  const decideShowcase = async (entry: SuperAdminShowcaseEntry, status: 'approved' | 'rejected') => {
+    setBusyId(entry.id);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch(`/api/admin/showcase/${entry.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status,
+          reviewNote: status === 'rejected' ? 'Please address the review feedback and resubmit.' : '',
+        }),
+      });
+      setSuccess(`“${entry.title}” ${status === 'approved' ? 'approved for' : 'declined from'} the public Showcase.`);
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not update this Showcase submission.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const controls = [
+    ['Users & roles', '/admin/users'],
+    ['Projects', '/admin/projects'],
+    ['Reports & moderation', '/admin/reports'],
+    ['Institutions', '/admin/institutions'],
+    ['Skills directory', '/admin/skills'],
+    ['Platform settings', '/admin/settings'],
+    ['Analytics', '/admin/analytics'],
+    ['Audit logs', '/admin/audit-logs'],
+    ['Assistant knowledge', '/admin/knowledge'],
+  ];
+
+  return (
+    <AdminLayout>
+      <div className="space-y-6">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin</p>
+          <h1 className="mt-1 text-2xl font-bold text-[#111318]">Platform Command Center</h1>
+          <p className="text-sm text-[#697386]">Review platform health, govern Showcase publishing, and open any management area.</p>
+        </div>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        <SuccessBanner message={success} onDismiss={() => setSuccess(null)} />
+
+        {loading || !data ? (
+          <LoadingSkeleton rows={3} />
+        ) : (
+          <>
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-3 2xl:grid-cols-3">
+              {[
+                ['Registered users', data.kpis.totalUsers],
+                ['Active members', data.kpis.activeMembers],
+                ['Projects', data.kpis.totalProjects],
+                ['Pending reports', data.kpis.pendingReports],
+                ['Awaiting Showcase review', data.kpis.pendingShowcase],
+                ['Published Showcase', data.kpis.publishedShowcase],
+                ['Community discussions', data.kpis.communityDiscussions],
+                ['Chat conversations', data.kpis.totalConversations],
+                ['Direct chats', data.kpis.directConversations],
+                ['Group chats', data.kpis.groupConversations],
+                ['Project chats', data.kpis.projectConversations],
+                ['Chat messages', data.kpis.totalMessages],
+              ].map(([label, value]) => (
+                <Card key={String(label)} className="p-4">
+                  <div className="text-xs font-medium text-[#697386]">{label}</div>
+                  <div className="mt-2 text-2xl font-bold tabular-nums text-[#111318]">{value}</div>
+                </Card>
+              ))}
+            </div>
+
+            <Card className="p-5 sm:p-6">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-[#111318]">Showcase review queue</h2>
+                  <p className="text-xs text-[#697386]">Approvals publish submissions on the public Showcase.</p>
+                </div>
+                <Link to="/admin/showcase" className="text-xs font-semibold text-[#1877F2] hover:underline">
+                  Open full queue
+                </Link>
+              </div>
+              {data.pendingShowcase.length === 0 ? (
+                <p className="py-5 text-center text-sm text-[#697386]">No Showcase submissions need review.</p>
+              ) : (
+                <div className="space-y-3">
+                  {data.pendingShowcase.map((entry) => (
+                    <div key={entry.id} className="flex flex-col gap-3 rounded-xl border border-[#E5E7EB] p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="text-xs text-[#697386]">{entry.category} · submitted by {entry.submitter_name}</div>
+                        <h3 className="mt-1 font-semibold text-[#111318]">{entry.title}</h3>
+                        <p className="mt-1 line-clamp-2 text-sm text-[#697386]">{entry.description}</p>
+                      </div>
+                      <div className="flex shrink-0 gap-2">
+                        <button type="button" disabled={busyId === entry.id} onClick={() => void decideShowcase(entry, 'approved')} className="rounded-lg bg-[#15803D] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                          {busyId === entry.id ? 'Saving…' : 'Approve'}
+                        </button>
+                        <button type="button" disabled={busyId === entry.id} onClick={() => void decideShowcase(entry, 'rejected')} className="rounded-lg bg-[#F27A21] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+              <Card className="p-5 sm:p-6">
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-[#111318]">Community discussions</h2>
+                    <p className="text-xs text-[#697386]">Recent visible topics and comment counts.</p>
+                  </div>
+                  <Link to="/admin/discussions" className="shrink-0 text-xs font-semibold text-[#1877F2] hover:underline">Moderate discussions</Link>
+                </div>
+                {data.recentDiscussions.length === 0 ? (
+                  <p className="py-5 text-center text-sm text-[#697386]">No discussions yet.</p>
+                ) : (
+                  <div className="divide-y divide-[#E5E7EB]">
+                    {data.recentDiscussions.map((discussion) => (
+                      <div key={discussion.id} className="py-3 first:pt-0 last:pb-0">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-[#111318]">{discussion.title}</p>
+                            <p className="mt-1 text-xs text-[#697386]">{discussion.category} · {discussion.author_name}</p>
+                          </div>
+                          <span className="shrink-0 text-xs text-[#697386]">{discussion.comment_count} comments</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+
+              <Card className="p-5 sm:p-6">
+                <div className="mb-4">
+                  <h2 className="text-base font-bold text-[#111318]">Chat activity</h2>
+                  <p className="text-xs text-[#697386]">Direct, group, and project activity. Read private message text only when a member has reported it in the safety queue.</p>
+                </div>
+                {data.recentConversations.length === 0 ? (
+                  <p className="py-5 text-center text-sm text-[#697386]">No chat activity yet.</p>
+                ) : (
+                  <div className="divide-y divide-[#E5E7EB]">
+                    {data.recentConversations.map((conversation) => (
+                      <div key={conversation.id} className="flex items-start justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-[#111318]">{conversation.label}</p>
+                          <p className="mt-1 text-xs text-[#697386]">{conversation.type} · {conversation.member_count} members</p>
+                        </div>
+                        <span className="shrink-0 text-xs text-[#697386]">{conversation.message_count} messages</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <Link to="/admin/reports" className="mt-4 inline-flex text-xs font-semibold text-[#1877F2] hover:underline">Review reported chat messages and safety reports</Link>
+              </Card>
+            </div>
+
+            <section>
+              <h2 className="mb-3 text-base font-bold text-[#111318]">Platform controls</h2>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {controls.map(([label, href]) => (
+                  <Link key={href} to={href} className="rounded-xl border border-[#E5E7EB] bg-white p-4 text-sm font-semibold text-[#111318] transition-colors hover:border-[#1877F2]/50 hover:text-[#1877F2]">
+                    {label} <span aria-hidden="true">→</span>
+                  </Link>
+                ))}
+              </div>
+            </section>
           </>
         )}
       </div>
@@ -1941,14 +2374,37 @@ export function AdminAnalyticsPage() {
           </div>
           <div className="flex flex-wrap gap-2">
             {(['users', 'projects', 'moderation'] as const).map((type) => (
-              <a
+              <button
                 key={type}
-                href={`/api/admin/analytics/export?type=${type}`}
+                type="button"
+                onClick={async () => {
+                  try {
+                    const headers = new Headers({ 'X-Requested-With': 'XMLHttpRequest' });
+                    const token = await getSupabaseAccessToken();
+                    if (token) headers.set('Authorization', `Bearer ${token}`);
+                    const res = await fetch(`/api/admin/analytics/export?type=${type}`, {
+                      headers,
+                      credentials: 'include',
+                    });
+                    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `devbuild-${type}-export.csv`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Unable to export CSV.');
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#111318] bg-white border border-[#E5E7EB] hover:bg-[#F5F7FA] rounded-lg capitalize"
               >
                 <Download className="w-3.5 h-3.5 text-[#1877F2]" />
                 <span>{type} CSV</span>
-              </a>
+              </button>
             ))}
           </div>
         </div>
@@ -2304,7 +2760,7 @@ export function AdminSettingsPage() {
               </div>
             </Card>
 
-            <div className="flex items-center justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span className="text-xs text-[#697386]">
                 {user?.role === 'super_admin'
                   ? 'Changes are applied immediately and logged.'

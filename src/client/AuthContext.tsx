@@ -10,6 +10,7 @@ interface PlatformConfig {
   flags: Record<string, boolean>;
   superAdminExists: boolean;
   googleOAuthConfigured: boolean;
+  superAdminBootstrapAvailable?: boolean;
   supabaseConfigured?: boolean;
   policyVersions?: { terms: string; privacy: string; guidelines: string };
 }
@@ -54,7 +55,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const data = await apiFetch<{ unreadCount: number }>('/api/notifications');
       setUnreadNotifications(data.unreadCount);
     } catch {
-      setUnreadNotifications(0);
+      // Keep the last known count on a transient auth/network failure.
+    }
+  }, []);
+
+  const hydrateSupabaseSessionUser = useCallback(async (authUser: Parameters<typeof loadOrCreateSupabaseUser>[0]) => {
+    const supabaseUser = await loadOrCreateSupabaseUser(authUser);
+    try {
+      // The Express database is authoritative for platform roles. Resolve it after
+      // Supabase identity hydration so role changes survive refresh and OAuth sign-in.
+      const response = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/me');
+      return response.user || supabaseUser;
+    } catch {
+      return supabaseUser;
     }
   }, []);
 
@@ -64,21 +77,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (isSupabaseConfigured && supabase) {
         const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
         if (!sessionErr && sessionData.session?.user) {
-          const sbUser = await loadOrCreateSupabaseUser(sessionData.session.user);
-          setUser(sbUser);
-          if (sbUser.accountState === 'active') {
-            void refreshUnreadCount();
-          }
-          return sbUser;
+          const hydrated = await hydrateSupabaseSessionUser(sessionData.session.user);
+          setUser(hydrated);
+          return hydrated;
         }
       }
 
       // 2. Otherwise check existing server session (e.g. email/password or direct OAuth)
       const data = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/me');
       setUser(data.user);
-      if (data.user?.accountState === 'active') {
-        void refreshUnreadCount();
-      }
       return data.user;
     } catch {
       setUser(null);
@@ -86,7 +93,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [refreshUnreadCount]);
+  }, [hydrateSupabaseSessionUser]);
+
+  // Load the badge count whenever an authenticated active user becomes available,
+  // including Supabase sign-in events that do not pass through refreshUser.
+  useEffect(() => {
+    if (!user || user.accountState !== 'active') {
+      setUnreadNotifications(0);
+      return;
+    }
+    void refreshUnreadCount();
+  }, [user?.id, user?.accountState, refreshUnreadCount]);
 
   useEffect(() => {
     void refreshConfig();
@@ -101,7 +118,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
-        void loadOrCreateSupabaseUser(session.user)
+        void hydrateSupabaseSessionUser(session.user)
           .then((sbUser) => {
             setUser(sbUser);
             setLoading(false);
@@ -115,7 +132,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
       listener.subscription.unsubscribe();
     };
-  }, [refreshConfig, refreshUser]);
+  }, [refreshConfig, refreshUser, hydrateSupabaseSessionUser]);
 
   // Real-time WebSocket connection for active authenticated users
   useEffect(() => {

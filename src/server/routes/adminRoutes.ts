@@ -1,15 +1,375 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
+import crypto from 'node:crypto';
 import { z } from 'zod';
 import { createNotification, db, recordAuditLog, slugify, uid } from '../db.ts';
-import { requireRole, type AuthedRequest } from '../auth.ts';
+import {
+  createSessionCookie,
+  getHydratedUser,
+  hashPassword,
+  requireRole,
+  verifyPassword,
+  type AuthedRequest,
+} from '../auth.ts';
 import { broadcastToUser } from '../realtime.ts';
 
 const router = Router();
 
 // All admin routes require at minimum Moderator, Admin, or Super Admin
-const requireStaff = requireRole(['moderator', 'admin', 'super_admin']);
-const requireAdmin = requireRole(['admin', 'super_admin']);
-const requireSuperAdmin = requireRole(['super_admin']);
+const requireMfaSetupRole = requireRole(['super_admin']);
+
+function isSuperAdminMfaEnabled(userId: string): boolean {
+  return Boolean((db.prepare('SELECT enabled_at FROM super_admin_mfa WHERE user_id = ?').get(userId) as { enabled_at: string | null } | undefined)?.enabled_at);
+}
+
+function requireMfaEnrolled(roles: Array<'moderator' | 'admin' | 'super_admin'>) {
+  const requireAllowedRole = requireRole(roles);
+  return (req: AuthedRequest, res: Response, next: (error?: unknown) => void): void => {
+    requireAllowedRole(req, res, () => {
+      if (req.authUser?.role === 'super_admin' && !isSuperAdminMfaEnabled(req.authUser.id)) {
+        res.status(403).json({ error: 'Set up two-factor authentication to continue.', code: 'MFA_SETUP_REQUIRED' });
+        return;
+      }
+      next();
+    });
+  };
+}
+
+const requireStaff = requireMfaEnrolled(['moderator', 'admin', 'super_admin']);
+const requireAdmin = requireMfaEnrolled(['admin', 'super_admin']);
+const requireSuperAdmin = requireMfaEnrolled(['super_admin']);
+
+const superAdminLoginAttempts = new Map<string, { count: number; firstAttemptAt: number }>();
+const superAdminMfaSetupAttempts = new Map<string, { count: number; firstAttemptAt: number }>();
+const SUPER_ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const SUPER_ADMIN_LOGIN_MAX_ATTEMPTS = 5;
+
+function isLocalSuperAdminBootstrapRequest(req: AuthedRequest): boolean {
+  try {
+    const configured = new URL(process.env.APP_URL || '');
+    const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+    const origin = new URL(String(req.headers.origin || ''));
+    return configured.protocol === 'http:' &&
+      localHosts.has(configured.hostname) &&
+      origin.origin === configured.origin &&
+      localHosts.has(origin.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function failSuperAdminLogin(res: Response, ip: string): void {
+  const now = Date.now();
+  const previous = superAdminLoginAttempts.get(ip);
+  const current = !previous || now - previous.firstAttemptAt > SUPER_ADMIN_LOGIN_WINDOW_MS
+    ? { count: 1, firstAttemptAt: now }
+    : { count: previous.count + 1, firstAttemptAt: previous.firstAttemptAt };
+  superAdminLoginAttempts.set(ip, current);
+  res.status(401).json({ error: 'Super-admin email or password is incorrect.' });
+}
+
+function registerMfaSetupFailure(ip: string): number {
+  const now = Date.now();
+  const previous = superAdminMfaSetupAttempts.get(ip);
+  const current = !previous || now - previous.firstAttemptAt > SUPER_ADMIN_LOGIN_WINDOW_MS
+    ? { count: 1, firstAttemptAt: now }
+    : { count: previous.count + 1, firstAttemptAt: previous.firstAttemptAt };
+  superAdminMfaSetupAttempts.set(ip, current);
+  return current.count;
+}
+
+const superAdminLoginSchema = z.object({
+  email: z.string().email().max(180),
+  password: z.string().min(12).max(128),
+  otp: z.string().regex(/^(\d{6}|[a-f0-9]{16})$/i).optional(),
+});
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function base32Encode(bytes: Buffer): string {
+  let bits = 0;
+  let value = 0;
+  let output = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return output;
+}
+
+function base32Decode(value: string): Buffer {
+  let bits = 0;
+  let buffer = 0;
+  const bytes: number[] = [];
+  for (const char of value.toUpperCase().replace(/=+$/g, '')) {
+    const index = BASE32_ALPHABET.indexOf(char);
+    if (index < 0) throw new Error('Invalid TOTP secret.');
+    buffer = (buffer << 5) | index;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((buffer >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function totpAt(secret: string, step: number): string {
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const digest = crypto.createHmac('sha1', base32Decode(secret)).update(counter).digest();
+  const offset = digest[digest.length - 1] & 15;
+  const binary = ((digest[offset] & 127) << 24) | ((digest[offset + 1] & 255) << 16) | ((digest[offset + 2] & 255) << 8) | (digest[offset + 3] & 255);
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+function getTotpStep(code: string, secret: string, lastUsedStep: number | null): number | null {
+  const currentStep = Math.floor(Date.now() / 30_000);
+  const supplied = Buffer.from(code);
+  for (const step of [currentStep - 2, currentStep - 1, currentStep, currentStep + 1, currentStep + 2]) {
+    if (lastUsedStep !== null && step <= lastUsedStep) continue;
+    const expected = Buffer.from(totpAt(secret, step));
+    if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) return step;
+  }
+  return null;
+}
+
+function encryptTotpSecret(secret: string): { ciphertext: string; iv: string; tag: string } {
+  const envKey = (process.env.TOKEN_ENCRYPTION_KEY || '').trim();
+  if (!envKey) throw new Error('The server encryption key is not configured.');
+  const key = crypto.createHash('sha256').update(envKey).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  return { ciphertext: ciphertext.toString('base64'), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') };
+}
+
+function decryptTotpSecret(row: { secret_ciphertext: string; secret_iv: string; secret_tag: string }): string {
+  const envKey = (process.env.TOKEN_ENCRYPTION_KEY || '').trim();
+  if (!envKey) throw new Error('The server encryption key is not configured.');
+  const key = crypto.createHash('sha256').update(envKey).digest();
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(row.secret_iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(row.secret_tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(row.secret_ciphertext, 'base64')), decipher.final()]).toString('utf8');
+}
+
+function verifyAndRecordTotp(userId: string, code: string): boolean {
+  const row = db.prepare('SELECT secret_ciphertext, secret_iv, secret_tag, last_used_step FROM super_admin_mfa WHERE user_id = ? AND enabled_at IS NOT NULL').get(userId) as
+    | { secret_ciphertext: string; secret_iv: string; secret_tag: string; last_used_step: number | null }
+    | undefined;
+  if (!row) return false;
+  try {
+    const step = getTotpStep(code, decryptTotpSecret(row), row.last_used_step);
+    if (step === null) return false;
+    const changed = db.prepare('UPDATE super_admin_mfa SET last_used_step = ? WHERE user_id = ? AND (last_used_step IS NULL OR last_used_step < ?)').run(step, userId, step);
+    return changed.changes === 1;
+  } catch {
+    return false;
+  }
+}
+
+function consumeMfaRecoveryCode(userId: string, code: string): boolean {
+  const codeHash = crypto.createHash('sha256').update(code.toLowerCase()).digest('hex');
+  const result = db.prepare(`UPDATE super_admin_mfa_recovery_codes SET used_at = datetime('now')
+    WHERE user_id = ? AND code_hash = ? AND used_at IS NULL`).run(userId, codeHash);
+  return result.changes === 1;
+}
+
+// Dedicated /admin/super login. Passwords are hashed using the platform's existing
+// scrypt helper and never written to logs or returned to the browser.
+router.post('/super-login', (req: AuthedRequest, res) => {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  const previous = superAdminLoginAttempts.get(ip);
+  const mfaPrevious = superAdminMfaSetupAttempts.get(ip);
+  if ((previous && now - previous.firstAttemptAt <= SUPER_ADMIN_LOGIN_WINDOW_MS && previous.count >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS) ||
+      (mfaPrevious && now - mfaPrevious.firstAttemptAt <= SUPER_ADMIN_LOGIN_WINDOW_MS && mfaPrevious.count >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS)) {
+    res.status(429).json({ error: 'Too many super-admin login attempts. Try again in 15 minutes.' });
+    return;
+  }
+
+  const parsed = superAdminLoginSchema.safeParse(req.body);
+  const bootstrapEmail = (process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
+  if (!parsed.success || !bootstrapEmail) {
+    failSuperAdminLogin(res, ip);
+    return;
+  }
+  const email = parsed.data.email.trim().toLowerCase();
+  if (email !== bootstrapEmail) {
+    failSuperAdminLogin(res, ip);
+    return;
+  }
+
+  let userId = '';
+  let firstRunCreated = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const existingSuperAdmin = db.prepare("SELECT user_id FROM user_roles WHERE role = 'super_admin' LIMIT 1").get() as
+      | { user_id: string }
+      | undefined;
+    const existingUser = db.prepare('SELECT id, password_hash, account_state FROM users WHERE email = ?').get(email) as
+      | { id: string; password_hash: string | null; account_state: string }
+      | undefined;
+
+    if (existingUser) {
+      if (!existingUser.password_hash || !verifyPassword(parsed.data.password, existingUser.password_hash)) {
+        db.exec('ROLLBACK');
+        failSuperAdminLogin(res, ip);
+        return;
+      }
+      const role = db.prepare('SELECT role FROM user_roles WHERE user_id = ?').get(existingUser.id) as
+        | { role: string }
+        | undefined;
+      if (role?.role !== 'super_admin') {
+        if (existingSuperAdmin || existingUser.account_state !== 'active') {
+          db.exec('ROLLBACK');
+          failSuperAdminLogin(res, ip);
+          return;
+        }
+        db.prepare(`
+          INSERT INTO user_roles (user_id, role, assigned_by, updated_at)
+          VALUES (?, 'super_admin', ?, datetime('now'))
+          ON CONFLICT (user_id) DO UPDATE SET role = 'super_admin', assigned_by = excluded.assigned_by, updated_at = datetime('now')
+        `).run(existingUser.id, existingUser.id);
+      }
+      userId = existingUser.id;
+    } else {
+      if (existingSuperAdmin || !isLocalSuperAdminBootstrapRequest(req)) {
+        db.exec('ROLLBACK');
+        failSuperAdminLogin(res, ip);
+        return;
+      }
+
+      userId = uid();
+      const localPart = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 24) || 'super_admin';
+      let username = localPart;
+      let suffix = 1;
+      while (db.prepare('SELECT 1 FROM profiles WHERE username = ?').get(username)) {
+        const suffixText = `_${suffix++}`;
+        username = `${localPart.slice(0, 24 - suffixText.length)}${suffixText}`;
+      }
+      db.prepare(`
+        INSERT INTO users (id, email, password_hash, auth_provider, account_state, onboarding_step)
+        VALUES (?, ?, ?, 'email', 'active', 5)
+      `).run(userId, email, hashPassword(parsed.data.password));
+      db.prepare("INSERT INTO user_roles (user_id, role, assigned_by) VALUES (?, 'super_admin', ?)").run(userId, userId);
+      db.prepare(`
+        INSERT INTO profiles (user_id, username, full_name, display_name)
+        VALUES (?, ?, 'Super Administrator', 'Super Administrator')
+      `).run(userId, username);
+      db.prepare('INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)').run(userId);
+      db.prepare('INSERT OR IGNORE INTO notification_preferences (user_id) VALUES (?)').run(userId);
+      firstRunCreated = true;
+    }
+
+    db.exec('COMMIT');
+  } catch {
+    try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+    res.status(409).json({ error: 'Super-admin sign-in could not be completed. Please try again.' });
+    return;
+  }
+
+  if (firstRunCreated) {
+    recordAuditLog(userId, 'SUPER_ADMIN_BOOTSTRAPPED', 'user', userId, { method: 'local-first-run-login' });
+  }
+  if (isSuperAdminMfaEnabled(userId)) {
+    if (!parsed.data.otp) {
+      res.status(401).json({ error: 'Enter the six-digit authenticator code.', code: 'MFA_REQUIRED' });
+      return;
+    }
+    const validOtp = /^\d{6}$/.test(parsed.data.otp)
+      ? verifyAndRecordTotp(userId, parsed.data.otp)
+      : /^[a-f0-9]{16}$/i.test(parsed.data.otp) && consumeMfaRecoveryCode(userId, parsed.data.otp);
+    if (!validOtp) {
+      registerMfaSetupFailure(ip);
+      res.status(401).json({ error: 'Authenticator code is invalid, expired, or already used. Wait for a fresh code and try again.', code: 'MFA_INVALID' });
+      return;
+    }
+  }
+  superAdminLoginAttempts.delete(ip);
+  superAdminMfaSetupAttempts.delete(ip);
+  createSessionCookie(res, userId);
+  res.json({ user: getHydratedUser(userId) });
+});
+
+router.get('/super-mfa/status', requireMfaSetupRole, (req: AuthedRequest, res) => {
+  res.json({ enabled: isSuperAdminMfaEnabled(req.authUser!.id) });
+});
+
+router.post('/super-mfa/setup', requireMfaSetupRole, (req: AuthedRequest, res) => {
+  try {
+    if (isSuperAdminMfaEnabled(req.authUser!.id)) {
+      res.status(409).json({ error: 'Two-factor authentication is already enabled.' });
+      return;
+    }
+    const secret = base32Encode(crypto.randomBytes(20));
+    const encrypted = encryptTotpSecret(secret);
+    db.prepare(`
+      INSERT INTO super_admin_mfa (user_id, secret_ciphertext, secret_iv, secret_tag, enabled_at, last_used_step)
+      VALUES (?, ?, ?, ?, NULL, NULL)
+      ON CONFLICT(user_id) DO UPDATE SET secret_ciphertext = excluded.secret_ciphertext,
+        secret_iv = excluded.secret_iv, secret_tag = excluded.secret_tag, enabled_at = NULL, last_used_step = NULL
+    `).run(req.authUser!.id, encrypted.ciphertext, encrypted.iv, encrypted.tag);
+    const accountLabel = encodeURIComponent(`DEVBUILD:${req.authUser!.email}`);
+    const issuer = encodeURIComponent('DEVBUILD Super Admin');
+    res.json({ secret, otpauthUrl: `otpauth://totp/${accountLabel}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30` });
+  } catch {
+    res.status(503).json({ error: 'Two-factor setup needs the server encryption key configured.' });
+  }
+});
+
+router.post('/super-mfa/verify', requireMfaSetupRole, (req: AuthedRequest, res) => {
+  const ip = req.ip || 'unknown';
+  const previous = superAdminMfaSetupAttempts.get(ip);
+  if (previous && Date.now() - previous.firstAttemptAt <= SUPER_ADMIN_LOGIN_WINDOW_MS && previous.count >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS) {
+    res.status(429).json({ error: 'Too many authenticator attempts. Try again in 15 minutes.' });
+    return;
+  }
+  const code = String(req.body?.code || '');
+  if (!/^\d{6}$/.test(code)) {
+    registerMfaSetupFailure(ip);
+    res.status(400).json({ error: 'Enter the current six-digit authenticator code.' });
+    return;
+  }
+  const row = db.prepare('SELECT secret_ciphertext, secret_iv, secret_tag FROM super_admin_mfa WHERE user_id = ? AND enabled_at IS NULL').get(req.authUser!.id) as
+    | { secret_ciphertext: string; secret_iv: string; secret_tag: string }
+    | undefined;
+  if (!row) {
+    res.status(400).json({ error: 'Start two-factor setup first.' });
+    return;
+  }
+  try {
+    const step = getTotpStep(code, decryptTotpSecret(row), null);
+    if (step === null) {
+      registerMfaSetupFailure(ip);
+      res.status(401).json({ error: 'That authenticator code did not match. Check that your device time is automatic and enter a fresh code.' });
+      return;
+    }
+    const recoveryCodes = Array.from({ length: 10 }, () => crypto.randomBytes(8).toString('hex'));
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE super_admin_mfa SET enabled_at = datetime(\'now\'), last_used_step = ? WHERE user_id = ? AND enabled_at IS NULL').run(step, req.authUser!.id);
+      db.prepare('DELETE FROM super_admin_mfa_recovery_codes WHERE user_id = ?').run(req.authUser!.id);
+      const insertRecoveryCode = db.prepare('INSERT INTO super_admin_mfa_recovery_codes (user_id, code_hash) VALUES (?, ?)');
+      for (const recoveryCode of recoveryCodes) {
+        insertRecoveryCode.run(req.authUser!.id, crypto.createHash('sha256').update(recoveryCode).digest('hex'));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    recordAuditLog(req.authUser!.id, 'SUPER_ADMIN_MFA_ENABLED', 'user', req.authUser!.id, { method: 'totp' });
+    superAdminMfaSetupAttempts.delete(ip);
+    res.json({ enabled: true, recoveryCodes });
+  } catch {
+    res.status(503).json({ error: 'Unable to verify two-factor setup.' });
+  }
+});
 
 // ==================== A. ADMIN OVERVIEW & REAL METRICS ====================
 router.get('/overview', requireStaff, (_req, res) => {
@@ -127,6 +487,71 @@ router.get('/overview', requireStaff, (_req, res) => {
       membersByInstitution,
     },
   });
+});
+
+// Super-admin command center data. Kept separate from the staff overview so this
+// platform-wide snapshot is authorized only for the super_admin role.
+router.get('/super-dashboard', requireSuperAdmin, (_req, res) => {
+  const kpis = {
+    totalUsers: (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c,
+    activeMembers: (db.prepare(`SELECT COUNT(*) as c FROM users WHERE account_state = 'active'`).get() as { c: number }).c,
+    totalProjects: (db.prepare('SELECT COUNT(*) as c FROM projects WHERE is_hidden = 0').get() as { c: number }).c,
+    pendingReports: (db.prepare(`SELECT COUNT(*) as c FROM reports WHERE status = 'pending'`).get() as { c: number }).c,
+    pendingShowcase: (db.prepare(`SELECT COUNT(*) as c FROM showcase_entries WHERE status = 'pending'`).get() as { c: number }).c,
+    publishedShowcase: (db.prepare(`SELECT COUNT(*) as c FROM showcase_entries WHERE status = 'approved'`).get() as { c: number }).c,
+    communityDiscussions: (db.prepare('SELECT COUNT(*) as c FROM discussions WHERE is_deleted = 0').get() as { c: number }).c,
+    totalConversations: (db.prepare('SELECT COUNT(*) as c FROM conversations').get() as { c: number }).c,
+    directConversations: (db.prepare("SELECT COUNT(*) as c FROM conversations WHERE type = 'direct'").get() as { c: number }).c,
+    groupConversations: (db.prepare("SELECT COUNT(*) as c FROM conversations WHERE type = 'group'").get() as { c: number }).c,
+    projectConversations: (db.prepare("SELECT COUNT(*) as c FROM conversations WHERE type = 'project'").get() as { c: number }).c,
+    totalMessages: (db.prepare('SELECT COUNT(*) as c FROM messages WHERE is_deleted = 0').get() as { c: number }).c,
+  };
+  const pendingShowcase = db
+    .prepare(
+      `SELECT se.id, se.title, se.description, se.category, se.status, se.created_at,
+              pr.display_name as submitter_name
+       FROM showcase_entries se
+       JOIN profiles pr ON pr.user_id = se.submitted_by
+       WHERE se.status = 'pending'
+       ORDER BY se.created_at ASC
+       LIMIT 8`,
+    )
+    .all();
+
+  const recentDiscussions = db
+    .prepare(
+      `SELECT d.id, d.title, d.created_at, dc.name as category, pr.display_name as author_name,
+              (SELECT COUNT(*) FROM discussion_comments comment
+               WHERE comment.discussion_id = d.id AND comment.is_deleted = 0 AND comment.is_hidden = 0) as comment_count
+       FROM discussions d
+       JOIN discussion_categories dc ON dc.id = d.category_id
+       JOIN profiles pr ON pr.user_id = d.author_id
+       WHERE d.is_deleted = 0 AND d.is_hidden = 0
+       ORDER BY d.created_at DESC
+       LIMIT 8`,
+    )
+    .all();
+
+  // Only aggregate and non-content metadata for private chats is returned here.
+  const recentConversations = db
+    .prepare(
+      `SELECT c.id, c.type,
+              CASE
+                WHEN c.type = 'direct' THEN 'Private direct conversation'
+                WHEN c.type = 'project' THEN COALESCE(p.title, c.name, 'Project conversation')
+                ELSE COALESCE(NULLIF(c.name, ''), 'Group conversation')
+              END as label,
+              (SELECT COUNT(*) FROM conversation_members cm WHERE cm.conversation_id = c.id) as member_count,
+              (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.is_deleted = 0) as message_count,
+              COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id AND m.is_deleted = 0), c.updated_at, c.created_at) as last_activity
+       FROM conversations c
+       LEFT JOIN projects p ON p.id = c.project_id
+       ORDER BY last_activity DESC
+       LIMIT 8`,
+    )
+    .all();
+
+  res.json({ kpis, pendingShowcase, recentDiscussions, recentConversations });
 });
 
 // ==================== B. USER MANAGEMENT ====================
@@ -732,9 +1157,18 @@ router.patch('/showcase/:id', requireAdmin, (req: AuthedRequest, res) => {
     res.status(404).json({ error: 'Showcase entry not found.' });
     return;
   }
-  const status = req.body.status || entry.status;
-  const isFeatured = req.body.isFeatured !== undefined ? (req.body.isFeatured ? 1 : 0) : entry.is_featured;
-  const reviewNote = String(req.body.reviewNote || '');
+  const parsed = z.object({
+    status: z.enum(['pending', 'approved', 'rejected']).optional(),
+    isFeatured: z.boolean().optional(),
+    reviewNote: z.string().trim().max(1000).optional().default(''),
+  }).safeParse(req.body);
+  if (!parsed.success || (!parsed.data.status && parsed.data.isFeatured === undefined)) {
+    res.status(400).json({ error: 'Choose a valid Showcase status or featured setting.' });
+    return;
+  }
+  const status = parsed.data.status || entry.status;
+  const isFeatured = parsed.data.isFeatured !== undefined ? (parsed.data.isFeatured ? 1 : 0) : entry.is_featured;
+  const reviewNote = parsed.data.reviewNote;
 
   db.prepare(`
     UPDATE showcase_entries

@@ -230,6 +230,7 @@ export const NIGERIAN_INSTITUTIONS: NigerianInstitutionSeed[] = [
   { name: 'Maryam Abacha American University of Nigeria, Kano', shortCode: 'MAAUN', category: 'Private University' },
   { name: 'McPherson University, Seriki Sotayo', shortCode: 'MCU', category: 'Private University' },
   { name: 'Mewar International University, Masaka', shortCode: 'MIU', category: 'Private University' },
+  { name: 'Miva Open University', shortCode: 'MIVA', category: 'Private University' },
   { name: 'Michael and Cecilia Ibru University, Agbarha-Otor', shortCode: 'MCIU', category: 'Private University' },
   { name: 'Mountain Top University, Prayer City', shortCode: 'MTU', category: 'Private University' },
   { name: 'Newgate University, Minna', shortCode: 'NUM', category: 'Private University' },

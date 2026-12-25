@@ -400,7 +400,7 @@ export function WorkspacePage() {
                   </div>
                   <h1 className="mt-1 text-2xl font-bold text-[#111318]">{data.project.title}</h1>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <Link
                     to={`/app/projects/${data.project.slug}`}
                     className="px-3.5 py-2 text-xs font-semibold text-[#111318] bg-[#F5F7FA] border border-[#E5E7EB] rounded-lg"
@@ -499,7 +499,7 @@ export function WorkspacePage() {
                   <div className="divide-y divide-[#E5E7EB]">
                     {data.members.map((m) => (
                       <div key={m.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-center gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
                           <Avatar src={m.avatar_url} name={m.display_name} size="sm" />
                           <div>
                             <Link to={`/app/developers/${m.username}`} className="text-sm font-semibold text-[#111318] hover:text-[#1877F2]">
@@ -671,16 +671,16 @@ export function WorkspacePage() {
                         </option>
                       ))}
                     </select>
-                    <div className="flex gap-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         type="date"
                         value={newTaskDue}
                         onChange={(e) => setNewTaskDue(e.target.value)}
-                        className="flex-1 px-2.5 py-2 text-xs border border-[#E5E7EB] rounded-lg"
+                        className="flex-1 min-w-0 px-2.5 py-2 text-xs border border-[#E5E7EB] rounded-lg"
                       />
                       <button
                         type="submit"
-                        className="px-4 py-2 text-xs font-semibold text-white bg-[#1877F2] rounded-lg whitespace-nowrap"
+                        className="px-4 py-2 text-xs font-semibold text-white bg-[#1877F2] rounded-lg whitespace-nowrap shrink-0"
                       >
                         Add Task
                       </button>
@@ -859,7 +859,7 @@ export function WorkspacePage() {
 
             {/* 5. Private Project Chat */}
             {tab === 'discussions' && (
-              <div className="bg-white border border-[#E5E7EB] rounded-xl flex flex-col h-[540px]">
+              <div className="bg-white border border-[#E5E7EB] rounded-xl flex flex-col h-[min(540px,calc(100dvh-16rem))] min-h-[360px]">
                 <div className="px-5 py-3.5 border-b border-[#E5E7EB] flex items-center justify-between">
                   <div>
                     <h2 className="text-sm font-bold text-[#111318]">Private Project Chat</h2>
@@ -1142,7 +1142,7 @@ export function WorkspacePage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#111318]/40 p-4">
           <form
             onSubmit={handleSubmitShowcase}
-            className="bg-white border border-[#E5E7EB] rounded-2xl max-w-lg w-full p-6 space-y-4"
+            className="bg-white border border-[#E5E7EB] rounded-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-6 space-y-4"
           >
             <h2 className="text-lg font-bold text-[#111318]">Submit to Public Showcase</h2>
             <p className="text-xs text-[#697386]">

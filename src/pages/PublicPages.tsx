@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowRight, Check, ChevronDown, ExternalLink, GitBranch, Layers, ShieldCheck, Users } from 'lucide-react';
 import { PublicLayout } from '../components/Layouts';
-import { DevGuildAssistant } from '../components/DevGuildAssistant';
 import { apiFetch } from '../client/api';
 import { useAuth } from '../client/AuthContext';
 import { EmptyState, LoadingSkeleton } from '../components/ui';
@@ -65,6 +64,7 @@ function EditorialPhoto({
   aspectClass = 'aspect-[4/3]',
   positionClass = 'object-center',
   className = '',
+  priority = false,
 }: {
   src: string;
   alt: string;
@@ -72,6 +72,7 @@ function EditorialPhoto({
   aspectClass?: string;
   positionClass?: string;
   className?: string;
+  priority?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
 
@@ -82,8 +83,11 @@ function EditorialPhoto({
           <img
             src={src}
             alt={alt}
-            loading="lazy"
-            referrerPolicy="no-referrer"
+            width={1200}
+            height={900}
+            loading={priority ? 'eager' : 'lazy'}
+            fetchPriority={priority ? 'high' : 'auto'}
+            decoding="async"
             onError={() => setFailed(true)}
             className={`w-full h-full object-cover ${positionClass}`}
           />
@@ -158,10 +162,11 @@ export function LandingPage() {
 
           <div className="lg:col-span-6">
             <EditorialPhoto
-              src="/src/assets/images/img_8.jpg"
+              src="/images/img_8.jpg"
               alt="Developers and product builders collaborating around laptops on real software"
               aspectClass="aspect-[4/3]"
               positionClass="object-center"
+              priority
               className="shadow-[0_20px_48px_rgba(15,20,28,0.08)]"
             />
           </div>
@@ -248,12 +253,12 @@ export function LandingPage() {
 
           <div className="lg:col-span-6 grid grid-cols-2 gap-4">
             <EditorialPhoto
-              src="/src/assets/images/img_1.jpg"
+              src="/images/img_1.jpg"
               alt="Developers pairing on software architecture"
               aspectClass="aspect-[4/5]"
             />
             <EditorialPhoto
-              src="/src/assets/images/img_3.jpg"
+              src="/images/img_3.jpg"
               alt="Product and engineering collaborators working across laptops"
               aspectClass="aspect-[4/5]"
               className="mt-8"
@@ -439,7 +444,6 @@ export function LandingPage() {
         </div>
       </section>
 
-      <DevGuildAssistant />
     </PublicLayout>
   );
 }
@@ -464,7 +468,7 @@ export function AboutPage() {
 
           <div className="lg:col-span-6">
             <EditorialPhoto
-              src="/src/assets/images/img_8.jpg"
+              src="/images/img_8.jpg"
               alt="Builders collaborating together around laptops"
               aspectClass="aspect-[4/3]"
               className="shadow-[0_18px_40px_rgba(15,20,28,0.08)]"
@@ -523,14 +527,14 @@ export function AboutPage() {
             </p>
           </div>
 
-          <div className="lg:col-span-6 grid grid-cols-2 gap-4">
+          <div className="lg:col-span-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
             <EditorialPhoto
-              src="/src/assets/images/img_4.jpg"
+              src="/images/img_4.jpg"
               alt="Team reviewing software design and architecture"
               aspectClass="aspect-[4/3]"
             />
             <EditorialPhoto
-              src="/src/assets/images/img_7.jpg"
+              src="/images/img_7.jpg"
               alt="Developers collaborating on backend and infrastructure workflows"
               aspectClass="aspect-[4/3]"
             />
@@ -542,7 +546,7 @@ export function AboutPage() {
       <section className="max-w-7xl mx-auto px-4 sm:px-6 py-16 lg:py-20 grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
         <div className="lg:col-span-5">
           <EditorialPhoto
-            src="/src/assets/images/img_6.jpg"
+            src="/images/img_6.jpg"
             alt="Independent professionals and builders discussing projects"
             aspectClass="aspect-[4/3]"
           />
@@ -616,7 +620,6 @@ export function AboutPage() {
         </div>
       </section>
 
-      <DevGuildAssistant />
     </PublicLayout>
   );
 }
@@ -685,18 +688,28 @@ export function PublicShowcasePage() {
                 <Link
                   key={entry.id}
                   to={`/showcase/${entry.slug}`}
-                  className="bg-white border border-[#E5E7EB] hover:border-[#1877F2]/50 rounded-xl p-6 flex flex-col justify-between transition-colors"
+                  className="bg-white border border-[#E5E7EB] hover:border-[#1652C8]/50 rounded-xl overflow-hidden flex flex-col justify-between transition-colors"
                 >
-                  <div>
-                    <div className="flex items-center justify-between text-xs text-[#697386]">
-                      <span>{entry.category}</span>
-                      <span>{entry.completionDate}</span>
+                  {entry.images?.[0] && (
+                    <img
+                      src={entry.images[0]}
+                      alt={`${entry.title} screenshot`}
+                      loading="lazy"
+                      className="w-full h-44 object-cover bg-[#F4F6F9] border-b border-[#E5E7EB]"
+                    />
+                  )}
+                  <div className="p-6 flex-1 flex flex-col justify-between">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 text-xs text-[#697386]">
+                        <span className="truncate">{entry.category}</span>
+                        <span className="shrink-0 tabular-nums">{entry.completionDate}</span>
+                      </div>
+                      <h2 className="mt-2 text-lg font-bold text-[#111318]">{entry.title}</h2>
+                      <p className="mt-2 text-sm text-[#697386] line-clamp-3">{entry.description}</p>
                     </div>
-                    <h2 className="mt-2 text-lg font-bold text-[#111318]">{entry.title}</h2>
-                    <p className="mt-2 text-sm text-[#697386] line-clamp-3">{entry.description}</p>
-                  </div>
-                  <div className="mt-5 pt-4 border-t border-[#E5E7EB] text-xs text-[#697386]">
-                    {entry.techStack.slice(0, 5).join(' · ')}
+                    <div className="mt-5 pt-4 border-t border-[#E5E7EB] text-xs text-[#697386]">
+                      {entry.techStack.slice(0, 5).join(' · ')}
+                    </div>
                   </div>
                 </Link>
               ))}
@@ -750,8 +763,22 @@ export function PublicShowcaseDetailPage() {
                 </>
               )}
             </div>
-            <h1 className="mt-3 text-3xl font-bold tracking-tight text-[#111318]">{entry.title}</h1>
+            <h1 className="mt-3 text-2xl sm:text-3xl font-bold tracking-tight text-[#111318]">{entry.title}</h1>
             <p className="mt-4 text-base text-[#111318] leading-relaxed whitespace-pre-line">{entry.description}</p>
+
+            {entry.images && entry.images.length > 0 && (
+              <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {entry.images.map((img, idx) => (
+                  <img
+                    key={`${img}-${idx}`}
+                    src={img}
+                    alt={`${entry.title} screenshot ${idx + 1}`}
+                    loading="lazy"
+                    className="w-full h-56 sm:h-64 object-cover rounded-xl border border-[#E5E7EB] bg-[#F4F6F9]"
+                  />
+                ))}
+              </div>
+            )}
 
             <div className="mt-8 pt-6 border-t border-[#E5E7EB]">
               <h2 className="text-sm font-semibold text-[#111318]">Problem Solved</h2>

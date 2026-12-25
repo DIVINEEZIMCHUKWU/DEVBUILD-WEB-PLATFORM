@@ -9,6 +9,8 @@ import {
   type AuthedRequest,
 } from '../auth.ts';
 import { broadcastToUser } from '../realtime.ts';
+import { createSupabaseServerUserClient } from '../supabase.ts';
+import { avatarStoragePathFromUrl, deletePrivateAvatar } from '../avatarStorage.ts';
 import { OTHER_INSTITUTION_VALUE } from '../../shared/nigerianInstitutions.ts';
 
 const router = Router();
@@ -216,13 +218,13 @@ router.get('/developers', requireActiveMember, (req: AuthedRequest, res) => {
     params.push(experienceLevel);
   }
   if (location) {
-    where += ` AND us.show_location = 1 AND (LOWER(pr.city) LIKE ? OR LOWER(pr.country) LIKE ?)`;
+    where += ` AND (LOWER(pr.city) LIKE ? OR LOWER(pr.country) LIKE ?)`;
     params.push(`%${location}%`, `%${location}%`);
   }
   if (institutionId === 'independent') {
     where += ` AND pr.is_independent = 1`;
   } else if (institutionId) {
-    where += ` AND us.show_institution = 1 AND pr.institution_id = ?`;
+    where += ` AND pr.institution_id = ?`;
     params.push(institutionId);
   }
   if (availability) {
@@ -262,7 +264,7 @@ router.get('/developers', requireActiveMember, (req: AuthedRequest, res) => {
               pr.country, pr.city, pr.is_independent, pr.institution_verified,
               pr.experience_level, pr.specialisation, pr.availability, pr.areas_of_interest,
               i.name as institution_name, i.short_code as institution_code,
-              us.show_location, us.show_institution, us.allow_direct_messages
+              us.allow_direct_messages
        FROM users u
        JOIN profiles pr ON pr.user_id = u.id
        LEFT JOIN institutions i ON i.id = pr.institution_id
@@ -299,9 +301,9 @@ router.get('/developers', requireActiveMember, (req: AuthedRequest, res) => {
       displayName: String(r.display_name || r.full_name),
       avatarUrl: (r.avatar_url as string | null) ?? null,
       bio: String(r.bio || ''),
-      location: r.show_location ? [r.city, r.country].filter(Boolean).join(', ') : null,
+      location: [r.city, r.country].filter(Boolean).join(', ') || null,
       isIndependent: Boolean(r.is_independent),
-      institutionName: r.show_institution ? (r.institution_name as string | null) : null,
+      institutionName: (r.institution_name as string | null) ?? null,
       institutionVerified: Boolean(r.institution_verified),
       experienceLevel: String(r.experience_level || ''),
       specialisation: String(r.specialisation || ''),
@@ -325,7 +327,7 @@ router.get('/developers/:username', requireActiveMember, (req: AuthedRequest, re
   const row = db
     .prepare(
       `SELECT u.id as user_id, u.account_state, pr.*, i.name as institution_name, prog.name as programme_name,
-              us.show_location, us.show_institution, us.show_links, us.allow_direct_messages
+              us.allow_direct_messages
        FROM profiles pr
        JOIN users u ON u.id = pr.user_id
        LEFT JOIN institutions i ON i.id = pr.institution_id
@@ -392,12 +394,12 @@ router.get('/developers/:username', requireActiveMember, (req: AuthedRequest, re
       displayName: String(row.display_name || ''),
       avatarUrl: (row.avatar_url as string | null) ?? null,
       bio: String(row.bio || ''),
-      country: isOwn || row.show_location ? String(row.country || '') : '',
-      city: isOwn || row.show_location ? String(row.city || '') : '',
+      country: String(row.country || ''),
+      city: String(row.city || ''),
       isIndependent: Boolean(row.is_independent),
-      institutionName: isOwn || row.show_institution ? (row.institution_name as string | null) : null,
-      programmeName: isOwn || row.show_institution ? (row.programme_name as string | null) : null,
-      academicLevel: isOwn || row.show_institution ? String(row.academic_level || '') : '',
+      institutionName: (row.institution_name as string | null) ?? null,
+      programmeName: (row.programme_name as string | null) ?? null,
+      academicLevel: String(row.academic_level || ''),
       institutionVerified: Boolean(row.institution_verified),
       experienceLevel: String(row.experience_level || ''),
       specialisation: String(row.specialisation || ''),
@@ -408,9 +410,9 @@ router.get('/developers/:username', requireActiveMember, (req: AuthedRequest, re
       projectIntent: String(row.project_intent || 'both'),
       professionalInterests: safeJsonArray(row.professional_interests as string),
       achievements: safeJsonArray(row.achievements as string),
-      githubUrl: isOwn || row.show_links ? String(row.github_url || '') : '',
-      linkedinUrl: isOwn || row.show_links ? String(row.linkedin_url || '') : '',
-      portfolioUrl: isOwn || row.show_links ? String(row.portfolio_url || '') : '',
+      githubUrl: String(row.github_url || ''),
+      linkedinUrl: String(row.linkedin_url || ''),
+      portfolioUrl: String(row.portfolio_url || ''),
       allowDirectMessages: String(row.allow_direct_messages || 'everyone'),
       skills,
       projectsCreated,
@@ -424,6 +426,12 @@ router.get('/developers/:username', requireActiveMember, (req: AuthedRequest, re
 
 // Update Own Profile
 const updateProfileSchema = z.object({
+  // Older profiles may not have a username yet. Treat an empty optional field as omitted
+  // so changing another profile field (such as the avatar) is not rejected.
+  username: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().min(3).max(24).regex(/^[a-z0-9_]+$/i).optional(),
+  ),
   fullName: z.string().min(2).max(100),
   displayName: z.string().min(2).max(60),
   avatarUrl: z.string().max(500).nullable().optional(),
@@ -452,24 +460,110 @@ const updateProfileSchema = z.object({
     .optional(),
 });
 
-router.put('/profile', requireActiveMember, (req: AuthedRequest, res) => {
+router.put('/profile', requireActiveMember, async (req: AuthedRequest, res) => {
   const parsed = updateProfileSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid profile update payload.' });
+    const details = parsed.error.issues
+      .map((issue) => `${issue.path.join('.') || 'profile'}: ${issue.message}`)
+      .join('; ');
+    res.status(400).json({ error: `Invalid profile update payload. ${details}` });
     return;
   }
 
   const userId = req.authUser!.id;
   const d = parsed.data;
-  const avatar = d.avatarUrl?.startsWith('/api/uploads/')
-    ? d.avatarUrl
-    : d.avatarUrl
-      ? sanitizeUrl(d.avatarUrl) || null
-      : null;
+  const username = d.username?.toLowerCase();
+  if (username) {
+    const duplicate = db.prepare('SELECT 1 FROM profiles WHERE username = ? AND user_id <> ?').get(username, userId);
+    if (duplicate) {
+      res.status(409).json({ error: 'That username is already in use.' });
+      return;
+    }
+  }
+  const avatarProvided = d.avatarUrl !== undefined;
+  let avatar: string | null | undefined;
+  if (!avatarProvided) {
+    avatar = undefined;
+  } else if (d.avatarUrl === null || d.avatarUrl === '') {
+    avatar = null;
+  } else if (avatarStoragePathFromUrl(d.avatarUrl!, userId)) {
+    avatar = d.avatarUrl;
+  } else if (d.avatarUrl!.startsWith('/api/storage/avatar/')) {
+    res.status(400).json({ error: 'Avatar storage paths must belong to your account.' });
+    return;
+  } else if (d.avatarUrl!.startsWith('/api/uploads/')) {
+    const assetId = d.avatarUrl!.slice('/api/uploads/'.length);
+    const asset = db.prepare('SELECT owner_id, purpose FROM uploaded_assets WHERE id = ?').get(assetId) as
+      | { owner_id: string; purpose: string }
+      | undefined;
+    if (!asset || asset.owner_id !== userId || asset.purpose !== 'avatar') {
+      res.status(400).json({ error: 'The uploaded avatar does not belong to your account.' });
+      return;
+    }
+    avatar = d.avatarUrl;
+  } else {
+    avatar = sanitizeUrl(d.avatarUrl!) || null;
+  }
+
+  const previousAvatar = (db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(userId) as
+    | { avatar_url: string | null }
+    | undefined)?.avatar_url || null;
+
+  if (req.supabaseAccessToken) {
+    const userSb = createSupabaseServerUserClient(req.supabaseAccessToken);
+    if (userSb) {
+      const patch: Record<string, unknown> = {
+        full_name: d.fullName.trim(),
+        display_name: d.displayName.trim(),
+        country: d.country.trim(),
+        city: d.city.trim(),
+        bio: d.bio.trim(),
+        specialisation: d.specialisation.trim(),
+        experience_level: d.experienceLevel,
+        availability: d.availability,
+        collaboration_arrangement: d.collaborationArrangement,
+        project_intent: d.projectIntent,
+        github_url: sanitizeUrl(d.githubUrl),
+        linkedin_url: sanitizeUrl(d.linkedinUrl),
+        portfolio_url: sanitizeUrl(d.portfolioUrl),
+      };
+      if (username) patch.username = username;
+      if (avatarProvided) patch.avatar_url = avatar;
+      if (d.areasOfInterest) patch.areas_of_interest = d.areasOfInterest;
+      if (d.preferredCategories) patch.preferred_categories = d.preferredCategories;
+      if (d.achievements) patch.achievements = d.achievements;
+      const { error: profileError } = await userSb.from('profiles').update(patch).eq('user_id', userId);
+      if (profileError) {
+        res.status(400).json({ error: `Could not save your Supabase profile: ${profileError.message}` });
+        return;
+      }
+      if (d.skills) {
+        const { error: deleteError } = await userSb.from('profile_skills').delete().eq('user_id', userId);
+        if (deleteError) {
+          res.status(400).json({ error: `Could not update your Supabase skills: ${deleteError.message}` });
+          return;
+        }
+        if (d.skills.length) {
+          const { error: insertError } = await userSb.from('profile_skills').insert(
+            d.skills.map((skill) => ({
+              user_id: userId,
+              skill_id: skill.skillId,
+              proficiency: skill.proficiency,
+              experience_type: skill.experienceType,
+            })),
+          );
+          if (insertError) {
+            res.status(400).json({ error: `Could not save your Supabase skills: ${insertError.message}` });
+            return;
+          }
+        }
+      }
+    }
+  }
 
   db.prepare(`
     UPDATE profiles
-    SET full_name = ?, display_name = ?, avatar_url = COALESCE(?, avatar_url),
+    SET username = COALESCE(?, username), full_name = ?, display_name = ?, avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END,
         country = ?, city = ?, bio = ?, specialisation = ?, experience_level = ?,
         availability = ?, collaboration_arrangement = ?, project_intent = ?,
         github_url = ?, linkedin_url = ?, portfolio_url = ?,
@@ -479,9 +573,11 @@ router.put('/profile', requireActiveMember, (req: AuthedRequest, res) => {
         updated_at = datetime('now')
     WHERE user_id = ?
   `).run(
+    username ?? null,
     d.fullName.trim(),
     d.displayName.trim(),
-    avatar,
+    avatarProvided ? 1 : 0,
+    avatar ?? null,
     d.country.trim(),
     d.city.trim(),
     d.bio.trim(),
@@ -507,6 +603,13 @@ router.put('/profile', requireActiveMember, (req: AuthedRequest, res) => {
     `);
     for (const s of d.skills) {
       ins.run(uid(), userId, s.skillId, s.proficiency, s.experienceType);
+    }
+  }
+
+  if (avatarProvided && previousAvatar && previousAvatar !== avatar) {
+    const deleted = await deletePrivateAvatar(previousAvatar, userId);
+    if (!deleted && avatarStoragePathFromUrl(previousAvatar, userId)) {
+      console.warn('[DEVBUILD] Replaced avatar cleanup was unsuccessful.');
     }
   }
 
@@ -779,6 +882,15 @@ router.post('/notifications/:id/read', requireActiveMember, (req: AuthedRequest,
 
 router.post('/notifications/read-all', requireActiveMember, (req: AuthedRequest, res) => {
   db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.authUser!.id);
+  res.json({ ok: true });
+});
+
+router.delete('/notifications/:id', requireActiveMember, (req: AuthedRequest, res) => {
+  const result = db.prepare('DELETE FROM notifications WHERE id = ? AND user_id = ?').run(req.params.id, req.authUser!.id);
+  if (Number(result.changes) === 0) {
+    res.status(404).json({ error: 'Notification not found.' });
+    return;
+  }
   res.json({ ok: true });
 });
 

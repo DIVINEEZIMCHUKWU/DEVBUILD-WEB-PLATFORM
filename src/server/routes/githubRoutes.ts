@@ -9,25 +9,27 @@ const router = Router();
 
 const GITHUB_STATE_COOKIE = 'github_oauth_nonce';
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING_STATES = 500;
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_SCOPES = 'read:user repo read:org';
 
-interface PendingOAuthState {
+interface OAuthStatePayload {
   userId: string;
   nonceHash: string;
-  expiresAt: number;
+  issuedAt: number;
 }
 
-const g = globalThis as typeof globalThis & {
-  __devbuildGithubOAuthStates?: Map<string, PendingOAuthState>;
-  __devbuildFallbackTokenKey?: Buffer;
-};
-const pendingStates = (g.__devbuildGithubOAuthStates ??= new Map<string, PendingOAuthState>());
-
 function getAppUrl(): string {
-  const raw = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  return raw;
+  const raw = (process.env.APP_URL || '').trim();
+  if (!raw || /your[-_ ]actual[-_ ]domain|example\.(com|org)|placeholder/i.test(raw)) return '';
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || url.search || url.hash || (url.pathname && url.pathname !== '/')) return '';
+    const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.protocol !== 'https:' && !localHttp) return '';
+    return url.origin;
+  } catch {
+    return '';
+  }
 }
 
 function getCallbackUrl(): string {
@@ -40,27 +42,23 @@ function getGithubOAuthConfig() {
   const clientSecret = (process.env.GITHUB_CLIENT_SECRET || '').trim();
   const orgName = (process.env.GITHUB_ORG_NAME || '').trim();
   const webhookSecret = (process.env.GITHUB_WEBHOOK_SECRET || '').trim();
+  const encryptionKeyConfigured = Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim());
   const callbackUrl = getCallbackUrl();
   return {
-    configured: Boolean(clientId && clientSecret && callbackUrl),
+    configured: Boolean(clientId && clientSecret && callbackUrl && encryptionKeyConfigured),
     clientId,
     clientSecret,
     orgName,
     webhookSecret,
+    encryptionKeyConfigured,
     callbackUrl,
   };
 }
 
 function getEncryptionKey(): Buffer {
   const envKey = (process.env.TOKEN_ENCRYPTION_KEY || '').trim();
-  if (envKey) {
-    return crypto.createHash('sha256').update(envKey).digest();
-  }
-  // Ephemeral in-memory CSPRNG fallback so boot never crashes when env var is omitted
-  if (!g.__devbuildFallbackTokenKey) {
-    g.__devbuildFallbackTokenKey = crypto.randomBytes(32);
-  }
-  return g.__devbuildFallbackTokenKey;
+  if (!envKey) throw new Error('Persistent GitHub token encryption is not configured.');
+  return crypto.createHash('sha256').update(envKey).digest();
 }
 
 function encryptToken(plaintext: string): { ciphertext: string; iv: string; tag: string } {
@@ -102,15 +100,48 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function pruneStates() {
-  const now = Date.now();
-  for (const [k, v] of pendingStates.entries()) {
-    if (v.expiresAt <= now) pendingStates.delete(k);
+function signOAuthState(payload: OAuthStatePayload, clientSecret: string): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto.createHmac('sha256', clientSecret).update(encoded).digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+function verifyOAuthState(state: string, clientSecret: string): OAuthStatePayload | null {
+  if (state.length > 2048) return null;
+  const [encoded, signature, extra] = state.split('.');
+  if (!encoded || !signature || extra !== undefined) return null;
+  const expected = crypto.createHmac('sha256', clientSecret).update(encoded).digest();
+  let provided: Buffer;
+  try {
+    provided = Buffer.from(signature, 'base64url');
+  } catch {
+    return null;
   }
-  if (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (oldest) pendingStates.delete(oldest);
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<OAuthStatePayload>;
+    const now = Date.now();
+    if (
+      typeof payload.userId !== 'string' || !payload.userId ||
+      typeof payload.nonceHash !== 'string' || !/^[a-f0-9]{64}$/.test(payload.nonceHash) ||
+      typeof payload.issuedAt !== 'number' || payload.issuedAt > now + 30_000 ||
+      now - payload.issuedAt > OAUTH_STATE_TTL_MS
+    ) return null;
+    return payload as OAuthStatePayload;
+  } catch {
+    return null;
   }
+}
+
+function oauthCookieOptions(req: Request) {
+  const secure = req.secure;
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: (secure ? 'none' : 'lax') as 'none' | 'lax',
+    maxAge: OAUTH_STATE_TTL_MS,
+    path: '/api/github/callback',
+  };
 }
 
 function renderPopupResultHtml(type: 'GITHUB_OAUTH_SUCCESS' | 'GITHUB_OAUTH_ERROR', message: string): string {
@@ -287,9 +318,11 @@ function isProjectOwnerOrAdmin(
   project: { owner_id: string },
   membership: { role: string; is_admin: number } | null,
   platformRole: string,
+  userId: string,
 ): boolean {
   if (platformRole === 'admin' || platformRole === 'super_admin') return true;
-  if (project.owner_id && membership && membership.is_admin === 1) return true;
+  if (project.owner_id === userId) return true;
+  if (membership && membership.is_admin === 1) return true;
   return false;
 }
 
@@ -327,7 +360,7 @@ router.get('/github/status', (req: AuthedRequest, res) => {
     orgName: cfg.orgName || null,
     webhookConfigured: Boolean(cfg.webhookSecret && cfg.callbackUrl),
     callbackUrl: cfg.callbackUrl || null,
-    encryptionKeyConfigured: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+    encryptionKeyConfigured: cfg.encryptionKeyConfigured,
     connected,
     tokenValid,
     account,
@@ -340,28 +373,20 @@ router.get('/github/oauth/url', requireActiveMember, (req: AuthedRequest, res) =
     res.status(503).json({
       code: 'GITHUB_NOT_CONFIGURED',
       error:
-        'GitHub OAuth is not configured on the server yet. Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in Settings > Secrets.',
+        'GitHub OAuth needs valid GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, APP_URL, and TOKEN_ENCRYPTION_KEY values on the server.',
     });
     return;
   }
 
-  pruneStates();
-  const state = crypto.randomBytes(24).toString('hex');
   const nonce = crypto.randomBytes(24).toString('hex');
-  pendingStates.set(state, {
+  const state = signOAuthState({
     userId: req.authUser!.id,
     nonceHash: sha256Hex(nonce),
-    expiresAt: Date.now() + OAUTH_STATE_TTL_MS,
-  });
+    issuedAt: Date.now(),
+  }, cfg.clientSecret);
 
-  // Unpartitioned SameSite=None; Secure; HttpOnly cookie so top-level popup callback shares cookie jar
-  res.cookie(GITHUB_STATE_COOKIE, nonce, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    maxAge: OAUTH_STATE_TTL_MS,
-    path: '/api/github/callback',
-  });
+  // Lax permits GitHub's top-level GET callback on localhost; HTTPS uses Secure cookies.
+  res.cookie(GITHUB_STATE_COOKIE, nonce, oauthCookieOptions(req));
 
   const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
   authorizeUrl.searchParams.set('client_id', cfg.clientId);
@@ -373,13 +398,11 @@ router.get('/github/oauth/url', requireActiveMember, (req: AuthedRequest, res) =
 });
 
 async function handleGithubCallback(req: Request, res: Response) {
-  const clearNonceCookie = () =>
-    res.clearCookie(GITHUB_STATE_COOKIE, {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      path: '/api/github/callback',
-    });
+  const cfg = getGithubOAuthConfig();
+  const clearNonceCookie = () => {
+    const { maxAge: _maxAge, ...options } = oauthCookieOptions(req);
+    res.clearCookie(GITHUB_STATE_COOKIE, options);
+  };
 
   const errorParam = String(req.query.error || '').trim();
   if (errorParam) {
@@ -400,10 +423,9 @@ async function handleGithubCallback(req: Request, res: Response) {
     return;
   }
 
-  const stored = pendingStates.get(state);
-  pendingStates.delete(state);
+  const stored = cfg.clientSecret ? verifyOAuthState(state, cfg.clientSecret) : null;
 
-  if (!stored || stored.expiresAt <= Date.now()) {
+  if (!stored) {
     res.status(400).type('html').send(renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'OAuth session expired. Please try connecting GitHub again.'));
     return;
   }
@@ -418,9 +440,16 @@ async function handleGithubCallback(req: Request, res: Response) {
     return;
   }
 
-  const cfg = getGithubOAuthConfig();
+  const stateUser = db.prepare('SELECT account_state FROM users WHERE id = ?').get(stored.userId) as
+    | { account_state: string }
+    | undefined;
+  if (!stateUser || stateUser.account_state !== 'active') {
+    res.status(403).type('html').send(renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'This DEVBUILD account is not active.'));
+    return;
+  }
+
   if (!cfg.configured) {
-    res.status(500).type('html').send(renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'GitHub OAuth is not configured on the server.'));
+    res.status(503).type('html').send(renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'GitHub OAuth server configuration is incomplete.'));
     return;
   }
 
@@ -640,8 +669,8 @@ function saveProjectRepoRecord(params: {
     params.userId,
   );
 
-  // Also keep projects.repository_url in sync so existing project views stay accurate
-  db.prepare(`UPDATE projects SET repository_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
+  // Also keep projects.github_repo_url in sync so existing project views stay accurate
+  db.prepare(`UPDATE projects SET github_repo_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
     params.repoUrl,
     params.projectId,
   );
@@ -654,7 +683,7 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role)) {
+  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id)) {
     res.status(403).json({ error: 'Only the project owner or a project admin can create a repository.' });
     return;
   }
@@ -762,7 +791,7 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role)) {
+  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id)) {
     res.status(403).json({ error: 'Only the project owner or a project admin can connect a repository.' });
     return;
   }
@@ -859,7 +888,7 @@ router.delete('/projects/:slug/github', requireActiveMember, (req: AuthedRequest
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role)) {
+  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id)) {
     res.status(403).json({ error: 'Only the project owner or an administrator can disconnect this repository.' });
     return;
   }
@@ -920,7 +949,7 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
       oauthConfigured: cfg.configured,
       orgName: cfg.orgName || null,
       userConnected: Boolean(userCreds),
-      canManage: isProjectOwnerOrAdmin(project, membership, req.authUser!.role),
+      canManage: isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id),
       repository: null,
     });
     return;
@@ -954,7 +983,7 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
     oauthConfigured: cfg.configured,
     orgName: cfg.orgName || null,
     userConnected: Boolean(userCreds),
-    canManage: isProjectOwnerOrAdmin(project, membership, req.authUser!.role),
+    canManage: isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id),
     repository: {
       id: repoRow.id,
       githubRepoId: repoRow.github_repo_id,
@@ -1198,7 +1227,7 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role)) {
+  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id)) {
     res.status(403).json({ error: 'Only the project owner or a project admin can manage GitHub collaborator access.' });
     return;
   }
@@ -1281,7 +1310,7 @@ router.delete('/projects/:slug/github/collaborators/:username', requireActiveMem
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role)) {
+  if (!isProjectOwnerOrAdmin(project, membership, req.authUser!.role, req.authUser!.id)) {
     res.status(403).json({ error: 'Only the project owner or a project admin can revoke collaborator access.' });
     return;
   }
@@ -1446,7 +1475,7 @@ export function handleGitHubWebhook(req: Request, res: Response): void {
       type: 'project_update',
       title: `[GitHub] ${linked.title}`,
       body: `${senderLogin ? `@${senderLogin}: ` : ''}${title}`,
-      linkUrl: `/app/projects/${linked.slug}?tab=repository`,
+      linkUrl: `/app/projects/${linked.slug}/workspace`,
     });
     if (notifId) broadcastToUser(m.user_id, 'notification:new', { id: notifId });
   }

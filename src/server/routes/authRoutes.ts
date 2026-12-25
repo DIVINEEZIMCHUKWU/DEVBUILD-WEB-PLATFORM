@@ -2,13 +2,14 @@ import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
 import { db, recordAuditLog, slugify, uid } from '../db.ts';
-import { getSupabaseServerConfig } from '../supabase.ts';
+import { createSupabaseServerAnonClient, getSupabaseServerConfig } from '../supabase.ts';
 import { CURRENT_POLICY_VERSIONS } from '../../shared/types.ts';
 import {
   clearSessionCookie,
   createSessionCookie,
   getHydratedUser,
   hashPassword,
+  requireActiveMember,
   requireAuth,
   verifyPassword,
   type AuthedRequest,
@@ -80,6 +81,7 @@ router.get('/public/config', (_req, res) => {
   const googleOAuthConfigured = Boolean(
     process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET,
   );
+  const superAdminBootstrapAvailable = Boolean(process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL?.trim());
   const supabaseCfg = getSupabaseServerConfig();
 
   res.json({
@@ -87,6 +89,7 @@ router.get('/public/config', (_req, res) => {
     flags,
     superAdminExists,
     googleOAuthConfigured,
+    superAdminBootstrapAvailable,
     supabaseConfigured: supabaseCfg.configured,
     policyVersions: CURRENT_POLICY_VERSIONS,
   });
@@ -271,8 +274,8 @@ router.post('/auth/google/callback', async (req, res) => {
   const cookieHeader = String(req.headers.cookie || '');
   const stateMatch = cookieHeader.match(/(?:^|;\s*)devguild_oauth_state=([^;]+)/);
   const expectedState = stateMatch ? decodeURIComponent(stateMatch[1]) : '';
-  if (expectedState && parsed.data.state && expectedState !== parsed.data.state) {
-    res.status(403).json({ error: 'Invalid OAuth state parameter. Please restart sign-in.' });
+  if (!expectedState || !parsed.data.state || expectedState !== parsed.data.state) {
+    res.status(403).json({ error: 'Invalid or missing OAuth state parameter. Please restart sign-in.' });
     return;
   }
 
@@ -355,21 +358,42 @@ router.post('/auth/google/callback', async (req, res) => {
   res.json({ user });
 });
 
-// One-time First-Run Super Administrator Bootstrap (atomically locks once claimed)
-router.post('/auth/claim-super-admin', requireAuth, (req: AuthedRequest, res) => {
-  const existingAdmin = db
-    .prepare(`SELECT user_id FROM user_roles WHERE role = 'super_admin' LIMIT 1`)
-    .get();
-  if (existingAdmin) {
-    res.status(403).json({ error: 'A Super Administrator is already configured for this platform.' });
+// One-time owner-only bootstrap. The allowlisted address is configured server-side.
+router.post('/auth/claim-super-admin', requireActiveMember, (req: AuthedRequest, res) => {
+  const bootstrapEmail = (process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
+  if (!bootstrapEmail) {
+    res.status(503).json({ error: 'First-run administrator setup is not configured on the server.' });
     return;
   }
 
   const user = req.authUser!;
-  db.prepare(`UPDATE user_roles SET role = 'super_admin', assigned_by = ?, updated_at = datetime('now') WHERE user_id = ?`).run(
-    user.id,
-    user.id,
-  );
+  if (user.email.trim().toLowerCase() !== bootstrapEmail) {
+    res.status(403).json({ error: 'This account is not authorised for first-run administrator setup.' });
+    return;
+  }
+
+  let claimed = false;
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const existingAdmin = db.prepare(`SELECT 1 FROM user_roles WHERE role = 'super_admin' LIMIT 1`).get();
+    if (!existingAdmin) {
+      const update = db.prepare(`
+        UPDATE user_roles
+        SET role = 'super_admin', assigned_by = ?, updated_at = datetime('now')
+        WHERE user_id = ? AND role = 'member'
+      `).run(user.id, user.id);
+      claimed = Number(update.changes) === 1;
+    }
+    db.exec('COMMIT');
+  } catch {
+    try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
+    res.status(409).json({ error: 'Administrator setup could not be completed. Please retry or contact support.' });
+    return;
+  }
+  if (!claimed) {
+    res.status(403).json({ error: 'A Super Administrator is already configured for this platform.' });
+    return;
+  }
   recordAuditLog(user.id, 'SUPER_ADMIN_BOOTSTRAPPED', 'user', user.id, { email: user.email });
 
   res.json({ user: getHydratedUser(user.id) });
@@ -387,7 +411,7 @@ const updatePasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
-router.post('/auth/password', requireAuth, (req: AuthedRequest, res) => {
+router.post('/auth/password', requireAuth, async (req: AuthedRequest, res) => {
   const parsed = updatePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'New password must be at least 8 characters.' });
@@ -397,6 +421,36 @@ router.post('/auth/password', requireAuth, (req: AuthedRequest, res) => {
   const row = db
     .prepare('SELECT password_hash FROM users WHERE id = ?')
     .get(req.authUser!.id) as { password_hash: string | null } | undefined;
+
+  if (req.authUser!.authProvider !== 'email') {
+    res.status(400).json({ error: 'Passwords for Google-authenticated accounts are managed by Google.' });
+    return;
+  }
+
+  if (req.supabaseAccessToken) {
+    if (!parsed.data.currentPassword) {
+      res.status(400).json({ error: 'Enter your current password to verify this change.' });
+      return;
+    }
+    const client = createSupabaseServerAnonClient();
+    if (!client) {
+      res.status(503).json({ error: 'Supabase password updates are not configured on the server.' });
+      return;
+    }
+    const { error: verifyError } = await client.auth.signInWithPassword({
+      email: req.authUser!.email,
+      password: parsed.data.currentPassword,
+    });
+    if (verifyError) {
+      res.status(400).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    const { error: updateError } = await client.auth.updateUser({ password: parsed.data.newPassword });
+    if (updateError) {
+      res.status(400).json({ error: 'Supabase could not update the password. Please try again.' });
+      return;
+    }
+  }
 
   if (row?.password_hash) {
     if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {

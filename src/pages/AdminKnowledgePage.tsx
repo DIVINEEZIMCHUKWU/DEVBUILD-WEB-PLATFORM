@@ -42,20 +42,17 @@ interface KbVersionRow {
 }
 
 const CATEGORIES = [
-  'Platform',
-  'Onboarding',
-  'Profiles',
-  'Membership',
-  'Projects',
+  'Identity & Overview',
+  'Authentication & Onboarding',
+  'Profiles & Roles',
+  'Projects & Teams',
   'Workspaces',
-  'GitHub',
+  'GitHub Integration',
   'Showcase',
-  'Messaging',
-  'Account',
-  'Guidelines',
-  'Security',
-  'FAQ',
-  'Limitations',
+  'Communication',
+  'Account & Safety',
+  'Policies & Safety',
+  'General',
 ];
 
 export function AdminKnowledgePage() {
@@ -81,7 +78,7 @@ export function AdminKnowledgePage() {
 
   const [editing, setEditing] = useState<KbArticleRow | 'new' | null>(null);
   const [formTitle, setFormTitle] = useState('');
-  const [formCategory, setFormCategory] = useState('Platform');
+  const [formCategory, setFormCategory] = useState('Identity & Overview');
   const [formStatus, setFormStatus] = useState<'draft' | 'published' | 'archived'>('published');
   const [formContent, setFormContent] = useState('');
   const [saving, setSaving] = useState(false);

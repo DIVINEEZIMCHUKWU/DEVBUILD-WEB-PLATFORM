@@ -6,8 +6,15 @@ import { apiFetch } from '../client/api';
 import { useAuth } from '../client/AuthContext';
 import { ErrorBanner } from '../components/ui';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import { loadOrCreateSupabaseUser } from '../lib/supabaseProfile';
 import type { AuthenticatedUser } from '../shared/types';
+
+const SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY = 'devbuild.super-admin-bootstrap-requested';
+
+async function claimSuperAdminIfRequested(): Promise<void> {
+  if (sessionStorage.getItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY) !== 'true') return;
+  sessionStorage.removeItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY);
+  await apiFetch('/api/auth/claim-super-admin', { method: 'POST' });
+}
 
 function mapOAuthError(raw: string | null): string | null {
   if (!raw) return null;
@@ -93,6 +100,11 @@ export function SignInPage() {
     setError(null);
     setSetupNotice(null);
     setGoogleLoading(true);
+    if (claimSuperAdmin && config?.superAdminBootstrapAvailable && !config.superAdminExists) {
+      sessionStorage.setItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY, 'true');
+    } else {
+      sessionStorage.removeItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY);
+    }
 
     try {
       // 1. Primary path: Supabase Auth Google OAuth
@@ -109,6 +121,7 @@ export function SignInPage() {
           },
         });
         if (oauthErr) {
+          sessionStorage.removeItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY);
           setError(mapOAuthError(oauthErr.message) || 'Unable to initiate Google sign-in via Supabase.');
         }
         return;
@@ -126,6 +139,7 @@ export function SignInPage() {
         'Google OAuth requires live credentials. Configure VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY with the Google provider enabled in Supabase (see README.md → Google Authentication Setup).',
       );
     } catch (err) {
+      sessionStorage.removeItem(SUPER_ADMIN_BOOTSTRAP_CLAIM_KEY);
       setError(err instanceof Error ? err.message : 'Unable to start Google sign-in.');
     } finally {
       setGoogleLoading(false);
@@ -137,7 +151,7 @@ export function SignInPage() {
   return (
     <PublicLayout>
       <div className="min-h-[calc(100vh-14rem)] flex items-center justify-center px-4 py-12 bg-[#F5F7FA]">
-        <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-2xl p-8 shadow-xs">
+        <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-2xl p-5 sm:p-8 shadow-xs">
           <div className="text-center">
             <h1 className="text-2xl font-bold text-[#111318]">
               {mode === 'signin' ? 'Sign in to DEVBUILD' : 'Create your DEVBUILD account'}
@@ -236,15 +250,15 @@ export function SignInPage() {
               <input
                 type="password"
                 required
-                minLength={8}
+                minLength={mode === 'register' ? 8 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
+                placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
                 className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
               />
             </div>
 
-            {config && !config.superAdminExists && mode === 'register' && (
+            {config?.superAdminBootstrapAvailable && !config.superAdminExists && (
               <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#F5F7FA] border border-[#E5E7EB] cursor-pointer">
                 <input
                   type="checkbox"
@@ -253,8 +267,11 @@ export function SignInPage() {
                   className="mt-0.5 rounded border-[#E5E7EB] text-[#1877F2]"
                 />
                 <span className="text-xs text-[#111318]">
-                  <strong>First-run setup:</strong> Claim initial Super Administrator role for this platform (locks once
-                  claimed).
+                  <strong>First-run setup:</strong>{' '}
+                  {mode === 'register'
+                    ? 'Claim the initial Super Administrator role when creating the allow-listed owner account.'
+                    : 'Claim the initial Super Administrator role after signing in to the allow-listed owner account.'}{' '}
+                  This option locks once claimed.
                 </span>
               </label>
             )}
@@ -398,8 +415,14 @@ export function OAuthCallbackPage() {
           return;
         }
 
+        await claimSuperAdminIfRequested();
+
         setStatusMessage('Loading your DEVBUILD profile...');
-        const hydrated = await loadOrCreateSupabaseUser(sessionData.session.user);
+        const hydrated = await refreshUser();
+        if (!hydrated) {
+          setError('Unable to load your DEVBUILD profile after authentication. Please sign in again.');
+          return;
+        }
         setUser(hydrated);
         routeByUserState(hydrated);
         return;
@@ -415,8 +438,9 @@ export function OAuthCallbackPage() {
         method: 'POST',
         body: JSON.stringify({ code, state }),
       });
-      await refreshUser();
-      routeByUserState(res.user);
+      await claimSuperAdminIfRequested();
+      const refreshed = await refreshUser();
+      routeByUserState(refreshed || res.user);
     };
 
     run().catch((err: Error) => {

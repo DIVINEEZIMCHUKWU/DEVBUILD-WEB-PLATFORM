@@ -334,9 +334,9 @@ export function WorkspaceGitHubPanel({
 
           {!data.oauthConfigured && (
             <div className="p-4 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-xs text-[#92400E]">
-              GitHub OAuth is not configured on the server yet. Add <code>GITHUB_CLIENT_ID</code> and{' '}
-              <code>GITHUB_CLIENT_SECRET</code> in <strong>Settings &gt; Secrets</strong> to enable live repository
-              creation and sync.
+              GitHub OAuth is not configured on the server yet. Add <code>APP_URL</code>,{' '}
+              <code>GITHUB_CLIENT_ID</code>, and <code>GITHUB_CLIENT_SECRET</code> in your server environment to enable
+              live repository creation and sync.
             </div>
           )}
 
