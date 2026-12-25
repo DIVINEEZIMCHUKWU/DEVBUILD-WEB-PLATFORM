@@ -1,6 +1,6 @@
 import { Router, type NextFunction, type Response } from 'express';
 import { z } from 'zod';
-import { db, findOrCreateCustomInstitution, uid } from '../db.ts';
+import { findOrCreateCustomInstitution, requireSupabaseAdmin, uid } from '../helpers.ts';
 import { getHydratedUser, requireAuth, sanitizeUrl, type AuthedRequest } from '../auth.ts';
 import { createSupabaseServerAdminClient, createSupabaseServerUserClient } from '../supabase.ts';
 import { avatarStoragePathFromUrl, deletePrivateAvatar, readPrivateAvatar, uploadPrivateAvatar } from '../avatarStorage.ts';
@@ -114,11 +114,23 @@ router.post('/uploads/image', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const assetId = uid();
-  db.prepare(`
-    INSERT INTO uploaded_assets (id, owner_id, mime_type, data_base64, size_bytes, purpose)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(assetId, req.authUser!.id, parsed.data.mimeType, parsed.data.dataBase64, buffer.length, parsed.data.purpose);
+  const { error } = await adminSb.from('uploaded_assets').insert({
+    id: assetId,
+    owner_id: req.authUser!.id,
+    mime_type: parsed.data.mimeType,
+    data_base64: parsed.data.dataBase64,
+    size_bytes: buffer.length,
+    purpose: parsed.data.purpose,
+  });
+  if (error) {
+    console.error('[DEVBUILD Upload] Supabase insert failed:', error.message);
+    res.status(500).json({ error: 'Unable to save uploaded image.' });
+    return;
+  }
 
   res.status(201).json({ url: `/api/uploads/${assetId}` });
 });
@@ -133,14 +145,28 @@ router.get('/storage/avatar/:userId/:fileName', requireAuth, async (req: AuthedR
     return;
   }
 
-  const owner = db.prepare('SELECT account_state FROM users WHERE id = ?').get(ownerId) as
-    | { account_state: string }
-    | undefined;
-  const blocked = viewer.id !== ownerId && db.prepare(`
-    SELECT 1 FROM blocked_users
-    WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)
-  `).get(viewer.id, ownerId, ownerId, viewer.id);
-  if (!owner || blocked || (viewer.id !== ownerId && (viewer.accountState !== 'active' || owner.account_state !== 'active'))) {
+  const adminSb = createSupabaseServerAdminClient();
+  let ownerState: string | null = null;
+  let isBlocked = false;
+  if (!adminSb) {
+    res.status(503).json({ error: 'Database service (Supabase) is not configured.' });
+    return;
+  }
+  const [{ data: sbOwner }, { data: sbBlocked }] = await Promise.all([
+    adminSb.from('profiles').select('account_state').eq('user_id', ownerId).maybeSingle(),
+    viewer.id !== ownerId
+      ? adminSb
+          .from('blocked_users')
+          .select('blocker_id')
+          .or(`and(blocker_id.eq.${viewer.id},blocked_id.eq.${ownerId}),and(blocker_id.eq.${ownerId},blocked_id.eq.${viewer.id})`)
+          .limit(1)
+      : Promise.resolve({ data: [] }),
+  ]);
+  if (sbOwner) {
+    ownerState = String(sbOwner.account_state);
+    isBlocked = Boolean(sbBlocked && sbBlocked.length > 0);
+  }
+  if (!ownerState || isBlocked || (viewer.id !== ownerId && (viewer.accountState !== 'active' || ownerState !== 'active'))) {
     res.status(404).json({ error: 'Avatar not found.' });
     return;
   }
@@ -163,9 +189,13 @@ router.delete('/uploads/avatar', requireAuth, async (req: AuthedRequest, res) =>
     res.status(400).json({ error: 'The avatar URL does not belong to your account.' });
     return;
   }
-  const profile = db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(req.authUser!.id) as
-    | { avatar_url: string | null }
-    | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: profile } = await adminSb
+    .from('profiles')
+    .select('avatar_url')
+    .eq('user_id', req.authUser!.id)
+    .maybeSingle();
   if (profile?.avatar_url === url) {
     res.status(409).json({ error: 'Save a different profile photo before removing the current one.' });
     return;
@@ -178,10 +208,14 @@ router.delete('/uploads/avatar', requireAuth, async (req: AuthedRequest, res) =>
   res.json({ ok: true });
 });
 
-router.get('/uploads/:id', (req: AuthedRequest, res) => {
-  const row = db
-    .prepare('SELECT mime_type, data_base64, purpose FROM uploaded_assets WHERE id = ?')
-    .get(req.params.id) as { mime_type: string; data_base64: string; purpose: string } | undefined;
+router.get('/uploads/:id', async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: row } = await adminSb
+    .from('uploaded_assets')
+    .select('mime_type, data_base64, purpose')
+    .eq('id', req.params.id)
+    .maybeSingle();
 
   if (!row) {
     res.status(404).json({ error: 'Asset not found.' });
@@ -194,8 +228,8 @@ router.get('/uploads/:id', (req: AuthedRequest, res) => {
     return;
   }
 
-  const buffer = Buffer.from(row.data_base64, 'base64');
-  res.setHeader('Content-Type', row.mime_type);
+  const buffer = Buffer.from(String(row.data_base64), 'base64');
+  res.setHeader('Content-Type', String(row.mime_type));
   res.setHeader('Cache-Control', 'private, max-age=86400');
   res.send(buffer);
 });
@@ -231,23 +265,33 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
   } else if (suppliedAvatar.startsWith('/api/storage/avatar/')) {
     res.status(400).json({ error: 'Avatar storage paths must belong to your account.' });
     return;
-  } else if (suppliedAvatar.startsWith('/api/uploads/')) {
+  } else if (!suppliedAvatar.startsWith('/api/uploads/')) {
+    avatar = sanitizeUrl(suppliedAvatar) || null;
+  }
+
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  if (suppliedAvatar && suppliedAvatar.startsWith('/api/uploads/')) {
     const assetId = suppliedAvatar.slice('/api/uploads/'.length);
-    const asset = db.prepare('SELECT owner_id, purpose FROM uploaded_assets WHERE id = ?').get(assetId) as
-      | { owner_id: string; purpose: string }
-      | undefined;
-    if (!asset || asset.owner_id !== userId || asset.purpose !== 'avatar') {
+    const { data: asset } = await adminSb
+      .from('uploaded_assets')
+      .select('owner_id, purpose')
+      .eq('id', assetId)
+      .maybeSingle();
+    if (!asset || String(asset.owner_id) !== userId || String(asset.purpose) !== 'avatar') {
       res.status(400).json({ error: 'The uploaded avatar does not belong to your account.' });
       return;
     }
     avatar = suppliedAvatar;
-  } else {
-    avatar = sanitizeUrl(suppliedAvatar) || null;
   }
 
-  const previousAvatar = (db.prepare('SELECT avatar_url FROM profiles WHERE user_id = ?').get(userId) as
-    | { avatar_url: string | null }
-    | undefined)?.avatar_url || null;
+  const { data: prevProf } = await adminSb
+    .from('profiles')
+    .select('avatar_url')
+    .eq('user_id', userId)
+    .maybeSingle();
+  const previousAvatar = (prevProf?.avatar_url as string | null) ?? null;
 
   const sbPatch: Record<string, unknown> = {
     full_name: parsed.data.fullName,
@@ -267,22 +311,6 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
     return;
   }
 
-  db.prepare(`
-    UPDATE profiles
-    SET full_name = ?, display_name = ?, avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END,
-        country = ?, city = ?, bio = ?, updated_at = datetime('now')
-    WHERE user_id = ?
-  `).run(
-    parsed.data.fullName,
-    parsed.data.displayName,
-    avatar !== undefined ? 1 : 0,
-    avatar ?? null,
-    parsed.data.country,
-    parsed.data.city,
-    parsed.data.bio,
-    userId,
-  );
-
   if (avatar !== undefined && previousAvatar && previousAvatar !== avatar) {
     const deleted = await deletePrivateAvatar(previousAvatar, userId);
     if (!deleted && avatarStoragePathFromUrl(previousAvatar, userId)) {
@@ -290,13 +318,13 @@ router.post('/onboarding/personal', requireOnboardingAccess, async (req: AuthedR
     }
   }
 
-  db.prepare(`
-    UPDATE users
-    SET onboarding_step = MAX(onboarding_step, 2), updated_at = datetime('now')
-    WHERE id = ?
-  `).run(userId);
-
-  res.json({ user: getHydratedUser(userId) });
+  res.json({
+    user: await getHydratedUser(userId, {
+      email: req.authUser!.email,
+      authProvider: req.authUser!.authProvider,
+      accessToken: req.supabaseAccessToken,
+    }),
+  });
 });
 
 // Step 2: Academic and professional information
@@ -337,14 +365,19 @@ router.post('/onboarding/academic', requireOnboardingAccess, async (req: AuthedR
     return;
   }
 
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   let institutionId: string | null = null;
   if (!isIndependent) {
     if (wantsCustomSchool) {
-      institutionId = findOrCreateCustomInstitution(customSchool).id;
+      institutionId = (await findOrCreateCustomInstitution(customSchool)).id;
     } else if (rawInstId) {
-      const existingInst = db
-        .prepare('SELECT id FROM institutions WHERE id = ?')
-        .get(rawInstId) as { id: string } | undefined;
+      const { data: existingInst } = await adminSb
+        .from('institutions')
+        .select('id')
+        .eq('id', rawInstId)
+        .maybeSingle();
       if (!existingInst) {
         res.status(400).json({
           error: 'Selected institution could not be found. Please choose from the list or enter your school name.',
@@ -352,7 +385,7 @@ router.post('/onboarding/academic', requireOnboardingAccess, async (req: AuthedR
         });
         return;
       }
-      institutionId = existingInst.id;
+      institutionId = String(existingInst.id);
     }
   }
   const programmeId = isIndependent || wantsCustomSchool ? null : parsed.data.programmeId || null;
@@ -361,6 +394,8 @@ router.post('/onboarding/academic', requireOnboardingAccess, async (req: AuthedR
     req,
     {
       is_independent: isIndependent,
+      institution_id: institutionId,
+      programme_id: programmeId,
       academic_level: isIndependent ? '' : parsed.data.academicLevel || '',
       experience_level: parsed.data.experienceLevel,
       specialisation: parsed.data.specialisation.trim(),
@@ -376,50 +411,42 @@ router.post('/onboarding/academic', requireOnboardingAccess, async (req: AuthedR
     return;
   }
 
-  let verified = 0;
   if (institutionId && parsed.data.institutionalEmail) {
-    const inst = db
-      .prepare('SELECT verification_domain, verification_method FROM institutions WHERE id = ?')
-      .get(institutionId) as { verification_domain: string | null; verification_method: string } | undefined;
+    const { data: inst } = await adminSb
+      .from('institutions')
+      .select('verification_domain, verification_method')
+      .eq('id', institutionId)
+      .maybeSingle();
 
     const emailDomain = parsed.data.institutionalEmail.split('@')[1]?.toLowerCase() || '';
-    const autoApproved =
+    const autoApproved = Boolean(
       inst?.verification_method === 'email_domain' &&
-      inst.verification_domain &&
-      emailDomain.endsWith(inst.verification_domain.toLowerCase());
+        inst.verification_domain &&
+        emailDomain.endsWith(String(inst.verification_domain).toLowerCase()),
+    );
 
-    verified = autoApproved ? 1 : 0;
-    db.prepare(`
-      INSERT INTO institution_verifications (id, user_id, institution_id, institutional_email, status)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(uid(), userId, institutionId, parsed.data.institutionalEmail.toLowerCase(), autoApproved ? 'verified' : 'pending');
+    await adminSb.from('institution_verifications').insert({
+      id: uid(),
+      user_id: userId,
+      institution_id: institutionId,
+      institutional_email: parsed.data.institutionalEmail.toLowerCase(),
+      status: autoApproved ? 'verified' : 'pending',
+    });
+    if (autoApproved) {
+      await adminSb
+        .from('profiles')
+        .update({ institution_verified: true, updated_at: new Date().toISOString() })
+        .eq('user_id', userId);
+    }
   }
 
-  db.prepare(`
-    UPDATE profiles
-    SET is_independent = ?, institution_id = ?, programme_id = ?, academic_level = ?,
-        experience_level = ?, specialisation = ?, areas_of_interest = ?, institution_verified = ?,
-        updated_at = datetime('now')
-    WHERE user_id = ?
-  `).run(
-    isIndependent ? 1 : 0,
-    institutionId,
-    programmeId,
-    parsed.data.academicLevel || '',
-    parsed.data.experienceLevel,
-    parsed.data.specialisation.trim(),
-    JSON.stringify(parsed.data.areasOfInterest),
-    verified,
-    userId,
-  );
-
-  db.prepare(`
-    UPDATE users
-    SET onboarding_step = MAX(onboarding_step, 3), updated_at = datetime('now')
-    WHERE id = ?
-  `).run(userId);
-
-  res.json({ user: getHydratedUser(userId) });
+  res.json({
+    user: await getHydratedUser(userId, {
+      email: req.authUser!.email,
+      authProvider: req.authUser!.authProvider,
+      accessToken: req.supabaseAccessToken,
+    }),
+  });
 });
 
 // Step 3: Developer skills & links
@@ -470,28 +497,33 @@ router.post('/onboarding/skills', requireOnboardingAccess, async (req: AuthedReq
     return;
   }
 
-  db.prepare('DELETE FROM profile_skills WHERE user_id = ?').run(userId);
-  const insertSkill = db.prepare(`
-    INSERT OR IGNORE INTO profile_skills (id, user_id, skill_id, proficiency, experience_type)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  for (const s of parsed.data.skills) {
-    insertSkill.run(uid(), userId, s.skillId, s.proficiency, s.experienceType);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const validSkills = parsed.data.skills.filter((s) => uuidRe.test(s.skillId));
+  if (validSkills.length > 0) {
+    await adminSb.from('profile_skills').delete().eq('user_id', userId);
+    const { error } = await adminSb.from('profile_skills').insert(
+      validSkills.map((s) => ({
+        user_id: userId,
+        skill_id: s.skillId,
+        proficiency: s.proficiency,
+        experience_type: s.experienceType,
+      })),
+    );
+    if (error) {
+      res.status(500).json({ error: `Could not save your skills: ${error.message}` });
+      return;
+    }
   }
 
-  db.prepare(`
-    UPDATE profiles
-    SET github_url = ?, linkedin_url = ?, portfolio_url = ?, updated_at = datetime('now')
-    WHERE user_id = ?
-  `).run(safeGithub, safeLinkedin, safePortfolio, userId);
-
-  db.prepare(`
-    UPDATE users
-    SET onboarding_step = MAX(onboarding_step, 4), updated_at = datetime('now')
-    WHERE id = ?
-  `).run(userId);
-
-  res.json({ user: getHydratedUser(userId) });
+  res.json({
+    user: await getHydratedUser(userId, {
+      email: req.authUser!.email,
+      authProvider: req.authUser!.authProvider,
+      accessToken: req.supabaseAccessToken,
+    }),
+  });
 });
 
 // Suggest new skill to admins
@@ -501,19 +533,29 @@ const suggestSkillSchema = z.object({
   reason: z.string().max(300).optional().default(''),
 });
 
-router.post('/skills/suggest', requireAuth, (req: AuthedRequest, res) => {
+router.post('/skills/suggest', requireAuth, async (req: AuthedRequest, res) => {
   const parsed = suggestSkillSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Provide a valid skill name.' });
     return;
   }
-  const id = uid();
-  db.prepare(`
-    INSERT INTO suggested_skills (id, user_id, name, category_id, reason)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(id, req.authUser!.id, parsed.data.name.trim(), parsed.data.categoryId || null, parsed.data.reason.trim());
-
-  res.status(201).json({ id, status: 'pending' });
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data, error } = await adminSb
+    .from('suggested_skills')
+    .insert({
+      user_id: req.authUser!.id,
+      name: parsed.data.name.trim(),
+      category_id: parsed.data.categoryId || null,
+      reason: parsed.data.reason.trim(),
+    })
+    .select('id')
+    .single();
+  if (error || !data?.id) {
+    res.status(500).json({ error: 'Unable to submit skill suggestion right now.' });
+    return;
+  }
+  res.status(201).json({ id: data.id, status: 'pending' });
 });
 
 // Step 4: Collaboration preferences & Community agreement -> Completes onboarding
@@ -543,12 +585,42 @@ router.post('/onboarding/complete', requireOnboardingAccess, async (req: AuthedR
 
   const userId = req.authUser!.id;
   // Verify previous steps are genuinely completed in DB (prevent API bypass!)
-  const profile = db
-    .prepare('SELECT full_name, display_name, bio, country, city, experience_level FROM profiles WHERE user_id = ?')
-    .get(userId) as Record<string, string> | undefined;
-  const skillCount = (
-    db.prepare('SELECT COUNT(*) as c FROM profile_skills WHERE user_id = ?').get(userId) as { c: number }
-  ).c;
+  let profile: Record<string, string> | undefined;
+  let skillCount = 0;
+
+  const adminSb = createSupabaseServerAdminClient();
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (adminSb && req.supabaseUser && uuidRe.test(userId)) {
+    const [profRes, skillRes] = await Promise.all([
+      adminSb
+        .from('profiles')
+        .select('full_name, display_name, bio, country, city, experience_level')
+        .eq('user_id', userId)
+        .maybeSingle(),
+      adminSb
+        .from('profile_skills')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId),
+    ]);
+    if (!profRes.error && profRes.data) {
+      profile = {
+        full_name: String(profRes.data.full_name || ''),
+        display_name: String(profRes.data.display_name || ''),
+        bio: String(profRes.data.bio || ''),
+        country: String(profRes.data.country || ''),
+        city: String(profRes.data.city || ''),
+        experience_level: String(profRes.data.experience_level || ''),
+      };
+    }
+    if (!skillRes.error && typeof skillRes.count === 'number') {
+      skillCount = skillRes.count;
+    }
+  }
+
+  if (!adminSb) {
+    res.status(503).json({ error: 'Database service (Supabase) is not configured.' });
+    return;
+  }
 
   if (!profile?.full_name || !profile.bio || !profile.experience_level || skillCount < 1) {
     res.status(400).json({
@@ -697,40 +769,14 @@ router.post('/onboarding/complete', requireOnboardingAccess, async (req: AuthedR
     }
   }
 
-  db.prepare(`
-    UPDATE profiles
-    SET preferred_categories = ?, availability = ?, collaboration_arrangement = ?,
-        project_intent = ?, professional_interests = ?, updated_at = datetime('now')
-    WHERE user_id = ?
-  `).run(
-    JSON.stringify(parsed.data.preferredCategories),
-    parsed.data.availability,
-    parsed.data.collaborationArrangement,
-    parsed.data.projectIntent,
-    JSON.stringify(parsed.data.professionalInterests),
-    userId,
-  );
-
-  db.prepare(`
-    UPDATE users
-    SET account_state = 'active',
-        onboarding_step = 5,
-        terms_accepted_at = ?,
-        privacy_accepted_at = ?,
-        guidelines_accepted_at = ?,
-        updated_at = datetime('now')
-    WHERE id = ?
-  `).run(now, now, now, userId);
-
-  const insertAcceptance = db.prepare(`
-    INSERT OR IGNORE INTO policy_acceptances (id, user_id, policy_type, policy_version, accepted_at)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  insertAcceptance.run(uid(), userId, 'terms', CURRENT_POLICY_VERSIONS.terms, now);
-  insertAcceptance.run(uid(), userId, 'privacy', CURRENT_POLICY_VERSIONS.privacy, now);
-  insertAcceptance.run(uid(), userId, 'guidelines', CURRENT_POLICY_VERSIONS.guidelines, now);
-
-  res.json({ user: getHydratedUser(userId), acceptedVersions: CURRENT_POLICY_VERSIONS });
+  res.json({
+    user: await getHydratedUser(userId, {
+      email: req.authUser!.email,
+      authProvider: req.authUser!.authProvider,
+      accessToken: req.supabaseAccessToken,
+    }),
+    acceptedVersions: CURRENT_POLICY_VERSIONS,
+  });
 });
 
 // Renewed acceptance endpoint for versioned policies
@@ -739,17 +785,28 @@ const acceptPolicySchema = z.object({
   policyVersion: z.string().min(1).max(40),
 });
 
-router.post('/policies/accept', requireAuth, (req: AuthedRequest, res) => {
+router.post('/policies/accept', requireAuth, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
   const parsed = acceptPolicySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid policy acceptance payload.' });
     return;
   }
   const now = new Date().toISOString();
-  db.prepare(`
-    INSERT OR IGNORE INTO policy_acceptances (id, user_id, policy_type, policy_version, accepted_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(uid(), req.authUser!.id, parsed.data.policyType, parsed.data.policyVersion, now);
+  const { error } = await adminSb.from('policy_acceptances').upsert(
+    {
+      user_id: req.authUser!.id,
+      policy_type: parsed.data.policyType,
+      policy_version: parsed.data.policyVersion,
+      accepted_at: now,
+    },
+    { onConflict: 'user_id,policy_type,policy_version', ignoreDuplicates: true },
+  );
+  if (error) {
+    res.status(500).json({ error: 'Unable to record policy acceptance.' });
+    return;
+  }
   res.json({ ok: true, acceptedAt: now });
 });
 

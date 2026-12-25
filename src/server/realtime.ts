@@ -1,99 +1,128 @@
 import type { Server as HttpServer } from 'node:http';
-import type { IncomingMessage } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db } from './db.ts';
-import crypto from 'node:crypto';
+import { createSupabaseServerAdminClient } from './supabase.ts';
 
 interface AuthedSocket extends WebSocket {
   userId?: string;
   accountState?: string;
   subscribedConversations?: Set<string>;
+  authenticated?: boolean;
 }
 
 const userSockets = new Map<string, Set<AuthedSocket>>();
 
-function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  if (!cookieHeader) return {};
-  const result: Record<string, string> = {};
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = decodeURIComponent(part.slice(idx + 1).trim());
-    result[key] = val;
+async function authenticateSupabaseJwt(token: string): Promise<{ userId: string; accountState: string } | null> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb || !token) return null;
+  try {
+    const { data, error } = await adminSb.auth.getUser(token);
+    if (error || !data?.user) return null;
+    const { data: profile } = await adminSb
+      .from('profiles')
+      .select('account_state')
+      .eq('user_id', data.user.id)
+      .maybeSingle();
+    return {
+      userId: data.user.id,
+      accountState: String(profile?.account_state || 'onboarding_incomplete'),
+    };
+  } catch {
+    return null;
   }
-  return result;
 }
 
-function hashSessionToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
+function registerSocket(ws: AuthedSocket, auth: { userId: string; accountState: string }): void {
+  if (ws.authenticated && ws.userId) {
+    const prev = userSockets.get(ws.userId);
+    prev?.delete(ws);
+    if (prev && prev.size === 0) userSockets.delete(ws.userId);
+  }
+  ws.userId = auth.userId;
+  ws.accountState = auth.accountState;
+  ws.authenticated = true;
+  ws.subscribedConversations = ws.subscribedConversations || new Set();
+
+  let set = userSockets.get(auth.userId);
+  if (!set) {
+    set = new Set();
+    userSockets.set(auth.userId, set);
+  }
+  set.add(ws);
+
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ event: 'connected', userId: auth.userId }));
+  }
 }
 
-function authenticateUpgrade(req: IncomingMessage): { userId: string; accountState: string } | null {
-  const cookies = parseCookies(req.headers.cookie);
-  const url = new URL(req.url || '/', 'http://localhost');
-  const rawToken = cookies['devguild_session'] || url.searchParams.get('token') || '';
-  if (!rawToken) return null;
-
-  const tokenHash = hashSessionToken(rawToken);
-  const row = db
-    .prepare(
-      `SELECT u.id as user_id, u.account_state
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > datetime('now')`,
-    )
-    .get(tokenHash) as { user_id: string; account_state: string } | undefined;
-
-  if (!row) return null;
-  return { userId: row.user_id, accountState: row.account_state };
+async function isConversationMember(conversationId: string, userId: string): Promise<boolean> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return false;
+  try {
+    const { data, error } = await adminSb
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    return !error && Boolean(data);
+  } catch {
+    return false;
+  }
 }
 
 export function setupWebSocketServer(httpServer: HttpServer): void {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
-  wss.on('connection', (ws: AuthedSocket, req) => {
-    const auth = authenticateUpgrade(req);
-    if (!auth) {
-      ws.close(4001, 'Unauthorized');
-      return;
-    }
-
-    ws.userId = auth.userId;
-    ws.accountState = auth.accountState;
-    ws.subscribedConversations = new Set();
-
-    let set = userSockets.get(auth.userId);
-    if (!set) {
-      set = new Set();
-      userSockets.set(auth.userId, set);
-    }
-    set.add(ws);
-
-    ws.send(JSON.stringify({ event: 'connected', userId: auth.userId }));
+  wss.on('connection', (ws: AuthedSocket) => {
+    // Require Supabase JWT first-frame authentication within 6 seconds (no tokens in URLs or local cookies)
+    const authTimer = setTimeout(() => {
+      if (!ws.authenticated) {
+        ws.close(4001, 'Unauthorized');
+      }
+    }, 6000);
 
     ws.on('message', (raw) => {
-      try {
-        const payload = JSON.parse(raw.toString()) as { type?: string; conversationId?: string };
-        if (payload.type === 'subscribe_conversation' && payload.conversationId && ws.userId) {
-          // Verify participant membership before subscribing
-          const member = db
-            .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
-            .get(payload.conversationId, ws.userId);
-          if (member) {
-            ws.subscribedConversations?.add(payload.conversationId);
+      void (async () => {
+        try {
+          const payload = JSON.parse(raw.toString()) as {
+            type?: string;
+            token?: string;
+            conversationId?: string;
+          };
+
+          if (payload.type === 'auth' && typeof payload.token === 'string') {
+            const sbAuth = await authenticateSupabaseJwt(payload.token);
+            if (!sbAuth) {
+              if (!ws.authenticated) ws.close(4001, 'Unauthorized');
+              return;
+            }
+            clearTimeout(authTimer);
+            registerSocket(ws, sbAuth);
+            return;
           }
-        } else if (payload.type === 'unsubscribe_conversation' && payload.conversationId) {
-          ws.subscribedConversations?.delete(payload.conversationId);
-        } else if (payload.type === 'ping') {
-          ws.send(JSON.stringify({ event: 'pong' }));
+
+          if (!ws.authenticated || !ws.userId) {
+            return;
+          }
+
+          if (payload.type === 'subscribe_conversation' && payload.conversationId) {
+            const allowed = await isConversationMember(payload.conversationId, ws.userId);
+            if (allowed) {
+              ws.subscribedConversations?.add(payload.conversationId);
+            }
+          } else if (payload.type === 'unsubscribe_conversation' && payload.conversationId) {
+            ws.subscribedConversations?.delete(payload.conversationId);
+          } else if (payload.type === 'ping') {
+            ws.send(JSON.stringify({ event: 'pong' }));
+          }
+        } catch {
+          // Ignore malformed frames
         }
-      } catch {
-        // Ignore malformed frames
-      }
+      })();
     });
 
     ws.on('close', () => {
+      clearTimeout(authTimer);
       if (ws.userId) {
         const sockets = userSockets.get(ws.userId);
         if (sockets) {
@@ -119,18 +148,33 @@ export function broadcastToUser(userId: string, event: string, data: unknown): v
 }
 
 export function broadcastToConversation(conversationId: string, event: string, data: unknown): void {
-  const members = db
-    .prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?')
-    .all(conversationId) as Array<{ user_id: string }>;
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return;
 
   const msg = JSON.stringify({ event, conversationId, data });
-  for (const m of members) {
-    const sockets = userSockets.get(m.user_id);
-    if (!sockets) continue;
-    for (const sock of sockets) {
-      if (sock.readyState === WebSocket.OPEN) {
-        sock.send(msg);
+  void Promise.resolve(
+    adminSb
+      .from('conversation_members')
+      .select('user_id')
+      .eq('conversation_id', conversationId),
+  )
+    .then(({ data: members, error }) => {
+      if (error || !members) return;
+      const seen = new Set<string>();
+      for (const m of members) {
+        const userId = String(m.user_id);
+        if (seen.has(userId)) continue;
+        seen.add(userId);
+        const sockets = userSockets.get(userId);
+        if (!sockets) continue;
+        for (const sock of sockets) {
+          if (sock.readyState === WebSocket.OPEN) {
+            sock.send(msg);
+          }
+        }
       }
-    }
-  }
+    })
+    .catch(() => {
+      // ignore transient broadcast lookup error
+    });
 }

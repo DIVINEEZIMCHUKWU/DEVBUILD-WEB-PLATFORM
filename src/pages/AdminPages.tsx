@@ -295,19 +295,105 @@ export function SuperAdminEntryPage() {
 }
 
 function SuperAdminMfaGate() {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [status, setStatus] = useState<{ enabled: boolean; verified: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    void apiFetch<{ enabled: boolean }>('/api/admin/super-mfa/status')
-      .then((result) => setEnabled(result.enabled))
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Unable to check two-factor setup.'));
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const result = await apiFetch<{ enabled: boolean; verified: boolean }>('/api/admin/super-mfa/status');
+      setStatus({ enabled: result.enabled, verified: Boolean(result.verified) });
+      setError(null);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to check two-factor setup.');
+    }
   }, []);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
   if (error) return <div className="mx-auto max-w-xl p-6"><ErrorBanner message={error} onDismiss={() => setError(null)} /></div>;
-  if (enabled === null) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
-  return enabled ? <SuperAdminDashboardPage /> : <SuperAdminMfaSetup />;
+  if (status === null) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
+  if (!status.enabled) return <SuperAdminMfaSetup onComplete={() => void loadStatus()} />;
+  if (!status.verified) return <SuperAdminMfaChallenge onVerified={() => setStatus({ enabled: true, verified: true })} />;
+  return (
+    <SuperAdminDashboardPage
+      onRequireChallenge={() => setStatus({ enabled: true, verified: false })}
+    />
+  );
 }
 
-function SuperAdminMfaSetup() {
+function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
+  const { user, signOut } = useAuth();
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await apiFetch<{ verified: boolean }>('/api/admin/super-mfa/challenge', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.trim() }),
+      });
+      setCode('');
+      onVerified();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to verify authenticator code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
+      <Card className="mx-auto max-w-md space-y-4 p-6 sm:p-8">
+        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin 2FA</p>
+        <h1 className="text-2xl font-bold text-[#111318]">Verify your authenticator code</h1>
+        <p className="text-sm text-[#697386]">
+          Signed in as <strong>{user?.email}</strong>. Enter the 6-digit code from your authenticator app or a 16-character one-time recovery code to unlock the Super Admin Dashboard.
+        </p>
+        <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        <form onSubmit={submit} className="space-y-4">
+          <div>
+            <label htmlFor="super-admin-challenge-code" className="mb-1.5 block text-xs font-semibold text-[#111318]">
+              Authenticator or recovery code
+            </label>
+            <input
+              id="super-admin-challenge-code"
+              autoComplete="one-time-code"
+              placeholder="6-digit code or 16-char recovery code"
+              maxLength={16}
+              required
+              autoFocus
+              value={code}
+              onChange={(event) => setCode(event.target.value.replace(/[^a-fA-F0-9]/g, '').slice(0, 16))}
+              className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 font-mono text-sm tracking-widest"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={busy || (code.length !== 6 && code.length !== 16)}
+            className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#242A35] disabled:opacity-50"
+          >
+            {busy ? 'Verifying…' : 'Verify and open dashboard'}
+          </button>
+        </form>
+        <button
+          type="button"
+          onClick={() => void signOut()}
+          className="w-full text-center text-xs font-semibold text-[#697386] hover:text-[#111318]"
+        >
+          Sign out
+        </button>
+      </Card>
+    </div>
+  );
+}
+
+function SuperAdminMfaSetup({ onComplete }: { onComplete: () => void }) {
   const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -346,7 +432,7 @@ function SuperAdminMfaSetup() {
           <div className="grid grid-cols-2 gap-2 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3">
             {(recoveryCodes || []).map((recoveryCode) => <code key={recoveryCode} className="font-mono text-sm text-[#111318]">{recoveryCode}</code>)}
           </div>
-          <button type="button" onClick={() => window.location.reload()} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white">I saved my codes · Open dashboard</button>
+          <button type="button" onClick={onComplete} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white">I saved my codes · Open dashboard</button>
         </Card>
       </div>
     );
@@ -378,34 +464,99 @@ function SuperAdminMfaSetup() {
 }
 
 function SuperAdminLoginPage() {
-  const { setUser } = useAuth();
+  const { user, refreshUser, signOut } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [otp, setOtp] = useState('');
-  const [otpRequired, setOtpRequired] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const handleGoogleSignIn = async () => {
+    if (!supabase) {
+      setError('Supabase Auth is not configured on this environment.');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const response = await apiFetch<{ user: import('../shared/types').AuthenticatedUser }>('/api/admin/super-login', {
-        method: 'POST',
-        body: JSON.stringify({ email: email.trim(), password, ...(otp ? { otp } : {}) }),
+      sessionStorage.setItem('devbuild_auth_next', '/admin/super');
+      const { error: oauthErr } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback`,
+          queryParams: {
+            access_type: 'offline',
+            prompt: 'select_account',
+          },
+        },
       });
-      // Super-admin local sessions are authoritative for platform roles.
-      if (supabase) await supabase.auth.signOut();
+      if (oauthErr) setError(oauthErr.message);
+    } catch {
+      setError('Unable to start Google sign-in right now.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!supabase) {
+      setError('Supabase Auth is not configured on this environment.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const { error: authErr } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (authErr) {
+        setError(authErr.message);
+        return;
+      }
       setPassword('');
-      setOtp('');
-      setUser(response.user);
+      const hydrated = await refreshUser();
+      if (!hydrated || hydrated.role !== 'super_admin') {
+        setError('This account is signed in, but it does not hold Super Admin privileges in Supabase.');
+        return;
+      }
       navigate('/admin/super', { replace: true });
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'MFA_REQUIRED') setOtpRequired(true);
-      setError(err instanceof ApiError ? err.message : 'Super-admin sign-in failed.');
+    } catch {
+      setError('Super-admin sign-in failed. Verify your Supabase Auth credentials and try again.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const [resetSent, setResetSent] = useState<string | null>(null);
+
+  const handlePasswordReset = async () => {
+    if (!supabase) {
+      setError('Supabase Auth is not configured on this environment.');
+      return;
+    }
+    const targetEmail = email.trim();
+    if (!targetEmail) {
+      setError('Enter your Super Admin email address above first, then click Forgot / Set password.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setResetSent(null);
+    try {
+      sessionStorage.setItem('devbuild_auth_next', '/admin/super');
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {
+        redirectTo: `${window.location.origin}/auth/callback`,
+      });
+      if (resetErr) {
+        setError(resetErr.message);
+        return;
+      }
+      setResetSent(`Password setup/reset email sent to ${targetEmail}. Check your inbox and spam folder.`);
+    } catch {
+      setError('Unable to send password reset email right now.');
     } finally {
       setBusy(false);
     }
@@ -417,10 +568,45 @@ function SuperAdminLoginPage() {
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">DEVBUILD</p>
         <h1 className="mt-2 text-2xl font-bold text-[#111318]">Super Admin Sign In</h1>
         <p className="mt-2 text-sm text-[#697386]">
-          Sign in with the configured super-admin email. First-time setup is available only on the local development origin.
+          Sign in with your Supabase Auth Super Admin account. Two-factor authentication (TOTP) is required to access the command center.
         </p>
-        <ErrorBanner message={error} onDismiss={() => setError(null)} />
-        <form onSubmit={submit} className="mt-5 space-y-4">
+
+        {user && user.role !== 'super_admin' && (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900 space-y-2">
+            <p>
+              Currently signed in as <strong>{user.email}</strong> (role: <strong>{user.role}</strong>). Only a verified <code className="font-mono text-xs">super_admin</code> can access this console.
+            </p>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="text-xs font-semibold underline hover:text-amber-950"
+            >
+              Sign out and switch account
+            </button>
+          </div>
+        )}
+
+        <div className="mt-4 space-y-2">
+          <ErrorBanner message={error} onDismiss={() => setError(null)} />
+          <SuccessBanner message={resetSent} onDismiss={() => setResetSent(null)} />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleGoogleSignIn()}
+          disabled={busy}
+          className="mt-5 w-full rounded-lg border border-[#D1D5DB] bg-white px-4 py-2.5 text-sm font-semibold text-[#111318] hover:bg-[#F9FAFB] disabled:opacity-50"
+        >
+          Continue with Google
+        </button>
+
+        <div className="my-5 flex items-center gap-3 text-xs text-[#697386]">
+          <span className="h-px flex-1 bg-[#E5E7EB]" />
+          <span>or sign in with email</span>
+          <span className="h-px flex-1 bg-[#E5E7EB]" />
+        </div>
+
+        <form onSubmit={submit} className="space-y-4">
           <div>
             <label htmlFor="super-admin-email" className="mb-1.5 block text-xs font-semibold text-[#111318]">Super Admin Email</label>
             <input
@@ -433,21 +619,23 @@ function SuperAdminLoginPage() {
               className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm"
             />
           </div>
-          {otpRequired && (
-            <div>
-              <label htmlFor="super-admin-otp" className="mb-1.5 block text-xs font-semibold text-[#111318]">Authenticator code</label>
-              <input id="super-admin-otp" autoComplete="one-time-code" placeholder="6-digit code or recovery code" maxLength={16} required value={otp} onChange={(event) => setOtp(event.target.value.replace(/[^a-fA-F0-9]/g, '').slice(0, 16))} className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm" />
-              <p className="mt-1 text-xs text-[#697386]">Codes refresh every 30 seconds. If you just enabled 2FA, wait for a fresh code before signing in again.</p>
-            </div>
-          )}
           <div>
-            <label htmlFor="super-admin-password" className="mb-1.5 block text-xs font-semibold text-[#111318]">Super Admin Password</label>
+            <div className="mb-1.5 flex items-center justify-between">
+              <label htmlFor="super-admin-password" className="block text-xs font-semibold text-[#111318]">Password</label>
+              <button
+                type="button"
+                onClick={() => void handlePasswordReset()}
+                disabled={busy}
+                className="text-xs font-semibold text-[#1652C8] hover:underline disabled:opacity-50"
+              >
+                Forgot / Set password?
+              </button>
+            </div>
             <div className="relative">
               <input
                 id="super-admin-password"
                 type={showPassword ? 'text' : 'password'}
                 required
-                minLength={12}
                 maxLength={128}
                 autoComplete="current-password"
                 value={password}
@@ -475,7 +663,11 @@ function SuperAdminLoginPage() {
 }
 
 /** Super-admin command center built on the existing platform controls and review APIs. */
-export function SuperAdminDashboardPage() {
+export function SuperAdminDashboardPage({
+  onRequireChallenge,
+}: {
+  onRequireChallenge?: () => void;
+} = {}) {
   const [data, setData] = useState<SuperAdminDashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -487,11 +679,24 @@ export function SuperAdminDashboardPage() {
       setData(await apiFetch<SuperAdminDashboardResponse>('/api/admin/super-dashboard'));
       setError(null);
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'MFA_VERIFICATION_REQUIRED' && onRequireChallenge) {
+        onRequireChallenge();
+        return;
+      }
       setError(err instanceof ApiError ? err.message : 'Unable to load super-admin dashboard data.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onRequireChallenge]);
+
+  const lockTwoFactor = async () => {
+    try {
+      await apiFetch('/api/admin/super-mfa/lock', { method: 'POST', body: '{}' });
+      onRequireChallenge?.();
+    } catch {
+      // ignore transient error
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -535,10 +740,22 @@ export function SuperAdminDashboardPage() {
   return (
     <AdminLayout>
       <div className="space-y-6">
-        <div>
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin</p>
-          <h1 className="mt-1 text-2xl font-bold text-[#111318]">Platform Command Center</h1>
-          <p className="text-sm text-[#697386]">Review platform health, govern Showcase publishing, and open any management area.</p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin</p>
+            <h1 className="mt-1 text-2xl font-bold text-[#111318]">Platform Command Center</h1>
+            <p className="text-sm text-[#697386]">Review platform health, govern Showcase publishing, and open any management area.</p>
+          </div>
+          {onRequireChallenge && (
+            <button
+              type="button"
+              onClick={() => void lockTwoFactor()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D1D5DB] bg-white px-3.5 py-2 text-xs font-semibold text-[#111318] hover:bg-[#F9FAFB]"
+            >
+              <Shield className="h-3.5 w-3.5" aria-hidden="true" />
+              Lock 2FA session
+            </button>
+          )}
         </div>
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
         <SuccessBanner message={success} onDismiss={() => setSuccess(null)} />
@@ -666,10 +883,216 @@ export function SuperAdminDashboardPage() {
                 ))}
               </div>
             </section>
+
+            <SuperAdminAccountCard />
           </>
         )}
       </div>
     </AdminLayout>
+  );
+}
+
+function SuperAdminAccountCard() {
+  const { user } = useAuth();
+  const [newEmail, setNewEmail] = useState(user?.email || '');
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [emailError, setEmailError] = useState<string | null>(null);
+  const [emailSuccess, setEmailSuccess] = useState<string | null>(null);
+
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showNew, setShowNew] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (user?.email) setNewEmail(user.email);
+  }, [user?.email]);
+
+  const handleEmailSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setEmailError(null);
+    setEmailSuccess(null);
+
+    const trimmed = newEmail.trim().toLowerCase();
+    if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setEmailError('Enter a valid email address.');
+      return;
+    }
+    if (trimmed === (user?.email || '').trim().toLowerCase()) {
+      setEmailError('Enter a different email address than your current one.');
+      return;
+    }
+    if (!supabase) {
+      setEmailError('Supabase Auth is not configured in this environment.');
+      return;
+    }
+
+    setEmailSaving(true);
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({ email: trimmed });
+      if (updateError) {
+        setEmailError(updateError.message || 'Could not start email change. You may need to sign in again.');
+        return;
+      }
+      setEmailSuccess(
+        `Confirmation sent. Check your inbox to verify changing your Super Admin login email to ${trimmed}. Your Super Admin role stays linked to your account.`,
+      );
+    } catch (err) {
+      setEmailError(err instanceof Error ? err.message : 'Could not update your email.');
+    } finally {
+      setEmailSaving(false);
+    }
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setError(null);
+    setSuccess(null);
+
+    if (newPassword.length < 12) {
+      setError('Choose a password with at least 12 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('The two passwords do not match.');
+      return;
+    }
+    if (!supabase) {
+      setError('Supabase Auth is not configured in this environment.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+      if (updateError) {
+        setError(updateError.message || 'Could not update your password. You may need to sign in again.');
+        return;
+      }
+      setNewPassword('');
+      setConfirmPassword('');
+      setSuccess('Your Super Admin password has been updated in Supabase Auth.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update your password.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card className="p-5 sm:p-6">
+      <div className="flex items-start gap-3">
+        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#1877F2]/10 text-[#1877F2]">
+          <Shield className="h-4 w-4" aria-hidden="true" />
+        </div>
+        <div className="min-w-0 flex-1 space-y-6">
+          <div>
+            <h2 className="text-base font-bold text-[#111318]">Super Admin Account (Email &amp; Password)</h2>
+            <p className="mt-1 text-xs text-[#697386]">
+              Manage your login email and password directly in Supabase Auth. Credentials are never stored in application tables.
+            </p>
+          </div>
+
+          <form onSubmit={handleEmailSubmit} className="max-w-xl space-y-3 border-b border-[#E5E7EB] pb-6">
+            <div className="text-xs font-semibold uppercase tracking-wide text-[#697386]">Login Email</div>
+            {emailError && <ErrorBanner message={emailError} onDismiss={() => setEmailError(null)} />}
+            {emailSuccess && <SuccessBanner message={emailSuccess} />}
+            <div className="flex flex-col sm:flex-row gap-2.5 sm:items-end">
+              <label className="block flex-1 space-y-1">
+                <span className="text-xs font-semibold text-[#111318]">Super Admin Email</span>
+                <input
+                  type="email"
+                  value={newEmail}
+                  onChange={(e) => setNewEmail(e.target.value)}
+                  autoComplete="email"
+                  required
+                  className="w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 text-sm text-[#111318] focus:border-[#1877F2] focus:outline-none"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={emailSaving}
+                className="rounded-lg border border-[#1877F2] bg-white px-4 py-2 text-xs font-semibold text-[#1877F2] transition-colors hover:bg-[#1877F2]/5 disabled:opacity-50 whitespace-nowrap"
+              >
+                {emailSaving ? 'Sending link…' : 'Update email'}
+              </button>
+            </div>
+            <p className="text-[11px] text-[#697386]">
+              Current login: <span className="font-medium text-[#111318]">{user?.email || '—'}</span>. Supabase sends a verification link before switching emails.
+            </p>
+          </form>
+
+          <form onSubmit={handleSubmit} className="max-w-xl space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-wide text-[#697386]">Account Password</div>
+            {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+            {success && <SuccessBanner message={success} />}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold text-[#111318]">New password</span>
+                <div className="relative">
+                  <input
+                    type={showNew ? 'text' : 'password'}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                    minLength={12}
+                    required
+                    placeholder="At least 12 characters"
+                    className="w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 pr-10 text-sm text-[#111318] focus:border-[#1877F2] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNew((v) => !v)}
+                    aria-label={showNew ? 'Hide new password' : 'Show new password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#697386] hover:text-[#111318]"
+                  >
+                    {showNew ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold text-[#111318]">Confirm password</span>
+                <div className="relative">
+                  <input
+                    type={showConfirm ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    autoComplete="new-password"
+                    minLength={12}
+                    required
+                    placeholder="Repeat new password"
+                    className="w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 pr-10 text-sm text-[#111318] focus:border-[#1877F2] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirm((v) => !v)}
+                    aria-label={showConfirm ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#697386] hover:text-[#111318]"
+                  >
+                    {showConfirm ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-[#1877F2] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1565D8] disabled:opacity-50"
+            >
+              {saving ? 'Updating password…' : 'Update password'}
+            </button>
+          </form>
+        </div>
+      </div>
+    </Card>
   );
 }
 
@@ -1109,9 +1532,13 @@ interface AdminProjectRow {
   category: string;
   difficulty: string;
   recruitment_status: string;
-  is_featured: number;
-  is_hidden: number;
-  is_completed: number;
+  visibility?: 'members_only' | 'public_summary';
+  is_featured: number | boolean;
+  is_hidden: number | boolean;
+  is_completed: number | boolean;
+  showcase_id?: string | null;
+  showcase_slug?: string | null;
+  showcase_status?: string | null;
   owner_name: string;
   member_count: number;
   task_count: number;
@@ -1125,6 +1552,8 @@ export function AdminProjectsPage() {
   const [status, setStatus] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+  const [publishingId, setPublishingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<AdminProjectRow | null>(null);
 
   const loadProjects = useCallback(async () => {
@@ -1150,16 +1579,41 @@ export function AdminProjectsPage() {
 
   const patchProject = async (
     id: string,
-    body: { isFeatured?: boolean; isHidden?: boolean; recruitmentStatus?: string },
+    body: { isFeatured?: boolean; isHidden?: boolean; recruitmentStatus?: string; visibility?: 'members_only' | 'public_summary' },
   ) => {
+    setError(null);
+    setSuccess(null);
     try {
       await apiFetch(`/api/admin/projects/${id}`, {
         method: 'PATCH',
         body: JSON.stringify(body),
       });
       await loadProjects();
+      if (body.isFeatured === true) {
+        setSuccess('Project featured and set to Public Summary so it now appears on the Homepage.');
+      } else if (body.visibility === 'public_summary') {
+        setSuccess('Project visibility set to Public Summary (visible on the Homepage).');
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to update project.');
+    }
+  };
+
+  const publishToShowcase = async (project: AdminProjectRow) => {
+    setPublishingId(project.id);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch<{ id: string; slug: string; status: string }>(
+        `/api/admin/projects/${project.id}/publish-showcase`,
+        { method: 'POST' },
+      );
+      setSuccess(`“${project.title}” is now approved and live on both the Homepage and public Showcase page.`);
+      await loadProjects();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to publish project to Showcase.');
+    } finally {
+      setPublishingId(null);
     }
   };
 
@@ -1180,11 +1634,12 @@ export function AdminProjectsPage() {
         <div>
           <h1 className="text-2xl font-bold text-[#111318]">Project Management</h1>
           <p className="text-sm text-[#697386]">
-            Feature top projects, moderate inappropriate listings, archive completed teams, or remove prohibited content.
+            Feature projects on the Homepage, publish them directly to the public Showcase, moderate listings, or archive teams.
           </p>
         </div>
 
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
+        <SuccessBanner message={success} />
 
         <Card className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3">
           <input
@@ -1229,59 +1684,99 @@ export function AdminProjectsPage() {
                   <th className="px-4 py-3">Project</th>
                   <th className="px-4 py-3">Owner</th>
                   <th className="px-4 py-3">Members / Tasks</th>
-                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Status &amp; Visibility</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E5E7EB]">
-                {projects.map((p) => (
-                  <tr key={p.id}>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-[#111318]">{p.title}</div>
-                      <div className="text-xs text-[#697386]">{p.category}</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[#111318]">{p.owner_name}</td>
-                    <td className="px-4 py-3 text-xs tabular-nums text-[#697386]">
-                      {p.member_count} members · {p.task_count} tasks
-                    </td>
-                    <td className="px-4 py-3 space-x-2">
-                      <StatusLabel tone={p.is_hidden ? 'red' : p.recruitment_status === 'open' ? 'green' : 'neutral'}>
-                        {p.is_hidden ? 'HIDDEN' : p.recruitment_status}
-                      </StatusLabel>
-                      {p.is_featured === 1 && <StatusLabel tone="orange">FEATURED</StatusLabel>}
-                    </td>
-                    <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => patchProject(p.id, { isFeatured: !p.is_featured })}
-                        className="text-xs font-medium text-[#F27A21] hover:underline"
-                      >
-                        {p.is_featured ? 'Unfeature' : 'Feature'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => patchProject(p.id, { isHidden: !p.is_hidden })}
-                        className="text-xs font-medium text-[#1877F2] hover:underline"
-                      >
-                        {p.is_hidden ? 'Restore' : 'Hide'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => patchProject(p.id, { recruitmentStatus: 'archived' })}
-                        className="text-xs font-medium text-[#697386] hover:underline"
-                      >
-                        Archive
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDelete(p)}
-                        className="text-xs font-medium text-[#DC2626] hover:underline"
-                      >
-                        Remove
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {projects.map((p) => {
+                  const isFeatured = Boolean(p.is_featured);
+                  const isHidden = Boolean(p.is_hidden);
+                  const isPublic = p.visibility === 'public_summary';
+                  const inShowcase = p.showcase_status === 'approved';
+                  return (
+                    <tr key={p.id}>
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-[#111318]">{p.title}</div>
+                        <div className="text-xs text-[#697386]">{p.category}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[#111318]">{p.owner_name}</td>
+                      <td className="px-4 py-3 text-xs tabular-nums text-[#697386]">
+                        {p.member_count} members · {p.task_count} tasks
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <StatusLabel tone={isHidden ? 'red' : p.recruitment_status === 'open' ? 'green' : 'neutral'}>
+                            {isHidden ? 'HIDDEN' : p.recruitment_status}
+                          </StatusLabel>
+                          <StatusLabel tone={isPublic ? 'blue' : 'neutral'}>
+                            {isPublic ? 'PUBLIC' : 'MEMBERS ONLY'}
+                          </StatusLabel>
+                          {isFeatured && <StatusLabel tone="orange">FEATURED</StatusLabel>}
+                          {inShowcase && p.showcase_slug && (
+                            <Link
+                              to={`/showcase/${p.showcase_slug}`}
+                              className="inline-flex items-center text-[11px] font-semibold text-[#15803D] hover:underline"
+                            >
+                              IN SHOWCASE ↗
+                            </Link>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                        {!inShowcase && (
+                          <button
+                            type="button"
+                            disabled={publishingId === p.id}
+                            onClick={() => void publishToShowcase(p)}
+                            className="text-xs font-semibold text-[#15803D] hover:underline disabled:opacity-50"
+                          >
+                            {publishingId === p.id ? 'Publishing…' : 'Publish to Showcase'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            patchProject(p.id, {
+                              visibility: isPublic ? 'members_only' : 'public_summary',
+                            })
+                          }
+                          className="text-xs font-medium text-[#111318] hover:underline"
+                        >
+                          {isPublic ? 'Make private' : 'Make public'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patchProject(p.id, { isFeatured: !isFeatured })}
+                          className="text-xs font-medium text-[#F27A21] hover:underline"
+                        >
+                          {isFeatured ? 'Unfeature' : 'Feature'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patchProject(p.id, { isHidden: !isHidden })}
+                          className="text-xs font-medium text-[#1877F2] hover:underline"
+                        >
+                          {isHidden ? 'Restore' : 'Hide'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patchProject(p.id, { recruitmentStatus: 'archived' })}
+                          className="text-xs font-medium text-[#697386] hover:underline"
+                        >
+                          Archive
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(p)}
+                          className="text-xs font-medium text-[#DC2626] hover:underline"
+                        >
+                          Remove
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </Card>
@@ -2648,12 +3143,14 @@ export function AdminSettingsPage() {
         <div>
           <h1 className="text-2xl font-bold text-[#111318]">Platform Settings &amp; Feature Flags</h1>
           <p className="text-sm text-[#697386]">
-            Manage global branding, announcement banners, maintenance mode, registration controls, and feature flags.
+            Manage global branding, announcement banners, maintenance mode, registration controls, feature flags, and Super Admin login email or password.
           </p>
         </div>
 
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
         <SuccessBanner message={success} onDismiss={() => setSuccess(null)} />
+
+        {user?.role === 'super_admin' && <SuperAdminAccountCard />}
 
         {loading ? (
           <LoadingSkeleton rows={4} />

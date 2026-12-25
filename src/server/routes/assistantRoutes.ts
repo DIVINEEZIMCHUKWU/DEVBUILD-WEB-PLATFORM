@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { GoogleGenAI } from '@google/genai';
-import { db, uid } from '../db.ts';
+import { requireSupabaseAdmin } from '../helpers.ts';
 import type { AuthedRequest } from '../auth.ts';
+import { createSupabaseServerAdminClient } from '../supabase.ts';
 
 const router = Router();
 
@@ -106,14 +107,24 @@ interface KbArticle {
   version: number;
 }
 
-function retrieveVerifiedArticles(query: string, limit = 5): Array<KbArticle & { score: number }> {
-  const rows = db
-    .prepare(
-      `SELECT id, slug, title, category, content, version
-       FROM knowledge_articles
-       WHERE status = 'published'`,
-    )
-    .all() as unknown as KbArticle[];
+async function retrieveVerifiedArticles(query: string, limit = 5): Promise<Array<KbArticle & { score: number }>> {
+  let rows: KbArticle[] = [];
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return [];
+  try {
+    const { data, error } = await adminSb
+      .from('knowledge_articles')
+      .select('id, slug, title, category, content, version')
+      .eq('status', 'published');
+    if (error) {
+      console.error('[DEVBUILD Guide] Failed to load knowledge articles:', error.message);
+      return [];
+    }
+    rows = (data || []) as KbArticle[];
+  } catch (err) {
+    console.error('[DEVBUILD Guide] Knowledge articles exception:', err instanceof Error ? err.message : err);
+    return [];
+  }
 
   const qLower = query.toLowerCase();
   const tokens = tokenize(query);
@@ -201,42 +212,84 @@ function isLiveDataQuestion(query: string): boolean {
   );
 }
 
-function buildAuthorizedLiveSnapshot(req: AuthedRequest): string | null {
+async function buildAuthorizedLiveSnapshot(req: AuthedRequest): Promise<string | null> {
   const user = req.authUser;
   if (!user) return null;
 
-  const projects = db
-    .prepare(
-      `SELECT p.title, p.slug, p.recruitment_status, pm.role,
-              (SELECT full_name FROM project_repositories pr WHERE pr.project_id = p.id) as repo_full_name
-       FROM project_members pm
-       JOIN projects p ON p.id = pm.project_id
-       WHERE pm.user_id = ?
-       ORDER BY pm.joined_at DESC
-       LIMIT 10`,
-    )
-    .all(user.id) as Array<{
+  let projects: Array<{
     title: string;
     slug: string;
     recruitment_status: string;
     role: string;
     repo_full_name: string | null;
-  }>;
+  }> = [];
+  let openTasks: Array<{ title: string; status: string; priority: string; project_title: string }> = [];
+  let ghConn: { github_username: string } | undefined;
 
-  const openTasks = db
-    .prepare(
-      `SELECT t.title, t.status, t.priority, p.title as project_title
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       WHERE t.assigned_to = ? AND t.status != 'Completed'
-       ORDER BY t.updated_at DESC
-       LIMIT 10`,
-    )
-    .all(user.id) as Array<{ title: string; status: string; priority: string; project_title: string }>;
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return null;
+  try {
+    const [pmRes, tasksRes, ghRes] = await Promise.all([
+      adminSb
+        .from('project_members')
+        .select('project_id, role, joined_at')
+        .eq('user_id', user.id)
+        .order('joined_at', { ascending: false })
+        .limit(10),
+      adminSb
+        .from('tasks')
+        .select('project_id, title, status, priority, updated_at')
+        .eq('assigned_to', user.id)
+        .neq('status', 'Completed')
+        .order('updated_at', { ascending: false })
+        .limit(10),
+      adminSb
+        .from('github_connections')
+        .select('github_username')
+        .eq('user_id', user.id)
+        .maybeSingle(),
+    ]);
 
-  const ghConn = db
-    .prepare('SELECT github_username FROM github_connections WHERE user_id = ?')
-    .get(user.id) as { github_username: string } | undefined;
+    const projIds = Array.from(
+      new Set([
+        ...(pmRes.data || []).map((m) => String(m.project_id)),
+        ...(tasksRes.data || []).map((t) => String(t.project_id)),
+      ]),
+    );
+    const [projsRes, reposRes] = projIds.length
+      ? await Promise.all([
+          adminSb.from('projects').select('id, title, slug, recruitment_status').in('id', projIds),
+          adminSb.from('project_repositories').select('project_id, full_name').in('project_id', projIds),
+        ])
+      : [{ data: [] }, { data: [] }];
+    const pMap = new Map((projsRes.data || []).map((p) => [String(p.id), p]));
+    const rMap = new Map((reposRes.data || []).map((r) => [String(r.project_id), String(r.full_name)]));
+
+    projects = (pmRes.data || [])
+      .map((m) => {
+        const p = pMap.get(String(m.project_id));
+        if (!p) return null;
+        return {
+          title: String(p.title),
+          slug: String(p.slug),
+          recruitment_status: String(p.recruitment_status),
+          role: String(m.role),
+          repo_full_name: rMap.get(String(p.id)) || null,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    openTasks = (tasksRes.data || []).map((t) => ({
+      title: String(t.title),
+      status: String(t.status),
+      priority: String(t.priority),
+      project_title: String(pMap.get(String(t.project_id))?.title || 'Project'),
+    }));
+    ghConn = ghRes.data ? { github_username: String(ghRes.data.github_username) } : undefined;
+  } catch (err) {
+    console.error('[DEVBUILD Guide] Live snapshot error:', err instanceof Error ? err.message : err);
+    return null;
+  }
 
   const lines = [
     `Signed-in member display name: ${user.profile?.displayName || 'Member'}`,
@@ -266,7 +319,7 @@ function buildAuthorizedLiveSnapshot(req: AuthedRequest): string | null {
   return lines.join('\n');
 }
 
-function logAssistantQuery(params: {
+async function logAssistantQuery(params: {
   userId: string | null;
   question: string;
   answerPreview: string;
@@ -274,25 +327,29 @@ function logAssistantQuery(params: {
   wasUnanswered: boolean;
   confidence: 'high' | 'low' | 'unanswered';
   sourceType: 'kb' | 'live' | 'fallback';
-}): string {
-  const id = uid();
-  db.prepare(`
-    INSERT INTO assistant_query_logs (
-      id, user_id, question, answer_preview, matched_article_ids,
-      was_unanswered, confidence, source_type, created_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `).run(
-    id,
-    params.userId,
-    params.question.slice(0, 500),
-    params.answerPreview.slice(0, 400),
-    JSON.stringify(params.matchedIds),
-    params.wasUnanswered ? 1 : 0,
-    params.confidence,
-    params.sourceType,
-  );
-  return id;
+}): Promise<string> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return '';
+  try {
+    const { data, error } = await adminSb
+      .from('assistant_query_logs')
+      .insert({
+        user_id: params.userId,
+        question: params.question.slice(0, 500),
+        answer_preview: params.answerPreview.slice(0, 400),
+        matched_article_ids: params.matchedIds,
+        was_unanswered: params.wasUnanswered,
+        confidence: params.confidence,
+        source_type: params.sourceType,
+      })
+      .select('id')
+      .single();
+    if (!error && data?.id) return String(data.id);
+    if (error) console.error('[DEVBUILD Guide] Log insert failed:', error.message);
+  } catch (err) {
+    console.error('[DEVBUILD Guide] Log insert exception:', err instanceof Error ? err.message : err);
+  }
+  return '';
 }
 
 const chatRequestSchema = z.object({
@@ -313,11 +370,21 @@ const chatRequestSchema = z.object({
     .default([]),
 });
 
-router.get('/assistant/status', (_req, res) => {
+router.get('/assistant/status', async (_req, res) => {
   const configured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
-  const publishedArticles = (
-    db.prepare(`SELECT COUNT(*) as c FROM knowledge_articles WHERE status = 'published'`).get() as { c: number }
-  ).c;
+  let publishedArticles = 0;
+  const adminSb = createSupabaseServerAdminClient();
+  if (adminSb) {
+    try {
+      const { count } = await adminSb
+        .from('knowledge_articles')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'published');
+      publishedArticles = count ?? 0;
+    } catch {
+      publishedArticles = 0;
+    }
+  }
   res.json({
     configured,
     publishedArticles,
@@ -356,7 +423,7 @@ router.post('/assistant/chat', async (req: AuthedRequest, res) => {
   // Respond warmly to greetings, thanks, farewells, and "what can you do" prompts
   const conversationalReply = detectConversationalIntent(question);
   if (conversationalReply) {
-    const logId = logAssistantQuery({
+    const logId = await logAssistantQuery({
       userId,
       question,
       answerPreview: conversationalReply,
@@ -376,23 +443,23 @@ router.post('/assistant/chat', async (req: AuthedRequest, res) => {
   }
 
   const wantsLive = isLiveDataQuestion(question);
-  let matchedArticles = retrieveVerifiedArticles(question, 5);
+  let matchedArticles = await retrieveVerifiedArticles(question, 5);
 
   // Support short conversational follow-ups (e.g., "tell me more", "how do I do that?")
   if (matchedArticles.length === 0 && parsed.data.history.length > 0 && question.split(/\s+/).length <= 8) {
     const prevUser = [...parsed.data.history].reverse().find((h) => h.role === 'user');
     if (prevUser) {
-      matchedArticles = retrieveVerifiedArticles(`${prevUser.content} ${question}`, 5);
+      matchedArticles = await retrieveVerifiedArticles(`${prevUser.content} ${question}`, 5);
     }
   }
 
-  const liveSnapshot = wantsLive ? buildAuthorizedLiveSnapshot(req) : null;
+  const liveSnapshot = wantsLive ? await buildAuthorizedLiveSnapshot(req) : null;
 
   // Hard no-guesswork gate: unauthenticated live-data questions cannot access private data
   if (wantsLive && !liveSnapshot) {
     const reply =
       'I can check your account status, projects, tasks, and GitHub connection after you sign in. For privacy and security, private member and project data is never shown to signed-out visitors.';
-    const logId = logAssistantQuery({
+    const logId = await logAssistantQuery({
       userId: null,
       question,
       answerPreview: reply,
@@ -413,7 +480,7 @@ router.post('/assistant/chat', async (req: AuthedRequest, res) => {
 
   // Hard no-guesswork gate: if no verified article matches AND it is not an authorized live-data question
   if (matchedArticles.length === 0 && !liveSnapshot) {
-    const logId = logAssistantQuery({
+    const logId = await logAssistantQuery({
       userId,
       question,
       answerPreview: NO_VERIFIED_INFO_REPLY,
@@ -482,7 +549,7 @@ STRICT NO-GUESSWORK RULES:
 
     const rawReply = (interaction.output_text || '').trim();
     if (!rawReply || rawReply.includes(INSUFFICIENT_SENTINEL)) {
-      const logId = logAssistantQuery({
+      const logId = await logAssistantQuery({
         userId,
         question,
         answerPreview: NO_VERIFIED_INFO_REPLY,
@@ -505,7 +572,7 @@ STRICT NO-GUESSWORK RULES:
     const confidence: 'high' | 'low' = liveSnapshot || topScore >= 4.2 ? 'high' : 'low';
     const sourceType: 'kb' | 'live' = liveSnapshot ? 'live' : 'kb';
 
-    const logId = logAssistantQuery({
+    const logId = await logAssistantQuery({
       userId,
       question,
       answerPreview: rawReply,
@@ -536,24 +603,35 @@ const feedbackSchema = z.object({
   note: z.string().trim().max(300).optional().default(''),
 });
 
-router.post('/assistant/feedback', (req, res) => {
+router.post('/assistant/feedback', async (req, res) => {
   const parsed = feedbackSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid feedback payload.' });
     return;
   }
 
-  const existing = db
-    .prepare('SELECT id FROM assistant_query_logs WHERE id = ?')
-    .get(parsed.data.logId) as { id: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const { data: existing } = await adminSb
+    .from('assistant_query_logs')
+    .select('id')
+    .eq('id', parsed.data.logId)
+    .maybeSingle();
   if (!existing) {
     res.status(404).json({ error: 'Assistant interaction record not found.' });
     return;
   }
 
-  db.prepare(
-    `UPDATE assistant_query_logs SET feedback = ?, feedback_note = ? WHERE id = ?`,
-  ).run(parsed.data.feedback, parsed.data.note, parsed.data.logId);
+  const { error } = await adminSb
+    .from('assistant_query_logs')
+    .update({ feedback: parsed.data.feedback, feedback_note: parsed.data.note })
+    .eq('id', parsed.data.logId);
+
+  if (error) {
+    res.status(500).json({ error: 'Unable to save feedback right now.' });
+    return;
+  }
 
   res.json({ ok: true });
 });

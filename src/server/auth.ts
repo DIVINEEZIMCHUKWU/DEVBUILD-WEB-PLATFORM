@@ -1,16 +1,22 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { User as SupabaseUser } from '@supabase/supabase-js';
-import { db, slugify, uid } from './db.ts';
+import { slugify } from './helpers.ts';
 import {
+  createSupabaseServerAdminClient,
   createSupabaseServerAnonClient,
   createSupabaseServerUserClient,
   getSupabaseServerConfig,
+  toStringArray,
 } from './supabase.ts';
 import type { AccountState, AuthenticatedUser, PlatformRole, UserProfile } from '../shared/types.ts';
 
 export const SESSION_COOKIE_NAME = 'devguild_session';
+export const SUPER_ADMIN_MFA_COOKIE_NAME = 'devbuild_super_mfa';
 const SESSION_TTL_DAYS = 14;
+const MFA_COOKIE_TTL_MS = 12 * 60 * 60 * 1000;
+
+const VALID_ROLES = new Set<PlatformRole>(['member', 'moderator', 'admin', 'super_admin']);
 
 export interface AuthedRequest extends Request {
   authUser?: AuthenticatedUser;
@@ -21,23 +27,34 @@ export interface AuthedRequest extends Request {
   authErrorMessage?: string;
 }
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+export function isSecureRequest(req?: Request): boolean {
+  if (!req) return process.env.NODE_ENV === 'production';
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) return false;
+  return process.env.NODE_ENV === 'production';
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const [salt, originalHex] = storedHash.split(':');
-  if (!salt || !originalHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const original = Buffer.from(originalHex, 'hex');
-  if (derived.length !== original.length) return false;
-  return crypto.timingSafeEqual(derived, original);
-}
-
-export function hashSessionToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
+export function getAuthCookieOptions(req: Request | undefined, maxAgeMs?: number) {
+  const secure = isSecureRequest(req);
+  const base: {
+    httpOnly: true;
+    secure: boolean;
+    sameSite: 'none' | 'lax';
+    partitioned?: boolean;
+    maxAge?: number;
+    path: string;
+  } = {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    path: '/',
+  };
+  if (secure) base.partitioned = true;
+  if (typeof maxAgeMs === 'number') base.maxAge = maxAgeMs;
+  return base;
 }
 
 export function parseCookies(req: Request): Record<string, string> {
@@ -54,97 +71,179 @@ export function parseCookies(req: Request): Record<string, string> {
   return result;
 }
 
-export function createSessionCookie(res: Response, userId: string): string {
-  const rawToken = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashSessionToken(rawToken);
-  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86400 * 1000).toISOString();
-
-  db.prepare(`
-    INSERT INTO sessions (id, user_id, token_hash, expires_at)
-    VALUES (?, ?, ?, ?)
-  `).run(uid(), userId, tokenHash, expiresAt);
-
-  res.cookie(SESSION_COOKIE_NAME, rawToken, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    maxAge: SESSION_TTL_DAYS * 86400 * 1000,
-    path: '/',
-  });
-
-  return rawToken;
+/**
+ * Stores the verified Supabase Auth access token in an HttpOnly cookie for
+ * same-origin API compatibility.
+ */
+export function setSupabaseSessionCookie(res: Response, accessToken: string, req?: Request): void {
+  res.cookie(SESSION_COOKIE_NAME, accessToken, getAuthCookieOptions(req, SESSION_TTL_DAYS * 86400 * 1000));
 }
 
-export function clearSessionCookie(res: Response, rawToken?: string): void {
-  if (rawToken) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSessionToken(rawToken));
-  }
-  res.clearCookie(SESSION_COOKIE_NAME, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    path: '/',
-  });
+export function clearSessionCookie(res: Response, req?: Request): void {
+  res.clearCookie(SESSION_COOKIE_NAME, getAuthCookieOptions(req));
+  clearSuperAdminMfaCookie(res, req);
 }
 
-export function getHydratedUser(userId: string): AuthenticatedUser | null {
-  const userRow = db
-    .prepare(
-      `SELECT u.id, u.email, u.account_state, u.auth_provider, u.onboarding_step, COALESCE(r.role, 'member') as role
-       FROM users u
-       LEFT JOIN user_roles r ON r.user_id = u.id
-       WHERE u.id = ?`,
-    )
-    .get(userId) as
-    | {
-        id: string;
-        email: string;
-        account_state: AccountState;
-        auth_provider: 'google' | 'email';
-        onboarding_step: number;
-        role: PlatformRole;
+function getMfaCookieSigningKey(): Buffer | null {
+  const envKey = (process.env.TOKEN_ENCRYPTION_KEY || '').trim();
+  if (!envKey) return null;
+  return crypto.createHash('sha256').update(`devbuild-mfa-cookie:${envKey}`).digest();
+}
+
+export function issueSuperAdminMfaCookie(res: Response, userId: string, req?: Request): boolean {
+  const key = getMfaCookieSigningKey();
+  if (!key) return false;
+  const expiresAt = Date.now() + MFA_COOKIE_TTL_MS;
+  const payload = `${userId}.${expiresAt}`;
+  const sig = crypto.createHmac('sha256', key).update(payload).digest('base64url');
+  res.cookie(SUPER_ADMIN_MFA_COOKIE_NAME, `${payload}.${sig}`, getAuthCookieOptions(req, MFA_COOKIE_TTL_MS));
+  return true;
+}
+
+export function clearSuperAdminMfaCookie(res: Response, req?: Request): void {
+  res.clearCookie(SUPER_ADMIN_MFA_COOKIE_NAME, getAuthCookieOptions(req));
+}
+
+export function hasValidSuperAdminMfaCookie(req: Request, userId: string): boolean {
+  const key = getMfaCookieSigningKey();
+  if (!key) return false;
+  const raw = parseCookies(req)[SUPER_ADMIN_MFA_COOKIE_NAME];
+  if (!raw) return false;
+  const parts = raw.split('.');
+  if (parts.length !== 3) return false;
+  const [cookieUserId, expiresAtRaw, sig] = parts;
+  if (cookieUserId !== userId) return false;
+  const expiresAt = Number(expiresAtRaw);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+  const payload = `${cookieUserId}.${expiresAtRaw}`;
+  const expectedSig = crypto.createHmac('sha256', key).update(payload).digest('base64url');
+  const providedBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+/**
+ * Hydrates an AuthenticatedUser directly from Supabase PostgreSQL and Supabase Auth.
+ */
+export async function getHydratedUser(
+  userId: string,
+  authMeta?: { email?: string; authProvider?: 'google' | 'email'; accessToken?: string },
+): Promise<AuthenticatedUser | null> {
+  const adminSb = createSupabaseServerAdminClient();
+  const sb = adminSb || (authMeta?.accessToken ? createSupabaseServerUserClient(authMeta.accessToken) : null);
+  if (!sb) return null;
+
+  let email = authMeta?.email || '';
+  let authProvider: 'google' | 'email' = authMeta?.authProvider || 'email';
+
+  if (adminSb && !email) {
+    try {
+      const { data: authData } = await adminSb.auth.admin.getUserById(userId);
+      if (authData?.user) {
+        email = (authData.user.email || '').trim().toLowerCase();
+        authProvider = authData.user.app_metadata?.provider === 'google' ? 'google' : 'email';
       }
-    | undefined;
+    } catch {
+      // ignore
+    }
+  }
 
-  if (!userRow) return null;
+  const [profileRes, roleRes, settingsRes, verificationRes, psRes] = await Promise.all([
+    sb.from('profiles').select('*').eq('user_id', userId).maybeSingle(),
+    sb.from('user_roles').select('role').eq('user_id', userId).maybeSingle(),
+    sb
+      .from('user_settings')
+      .select('show_location, show_institution, show_links, allow_direct_messages')
+      .eq('user_id', userId)
+      .maybeSingle(),
+    sb
+      .from('institution_verifications')
+      .select('status')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    sb
+      .from('profile_skills')
+      .select('skill_id, proficiency, experience_type')
+      .eq('user_id', userId),
+  ]);
 
-  const profileRow = db
-    .prepare(
-      `SELECT p.*, i.name as institution_name, pr.name as programme_name,
-              s.show_location, s.show_institution, s.show_links, s.allow_direct_messages,
-              (SELECT status FROM institution_verifications iv WHERE iv.user_id = p.user_id ORDER BY iv.created_at DESC LIMIT 1) as verification_status
-       FROM profiles p
-       LEFT JOIN institutions i ON i.id = p.institution_id
-       LEFT JOIN programmes pr ON pr.id = p.programme_id
-       LEFT JOIN user_settings s ON s.user_id = p.user_id
-       WHERE p.user_id = ?`,
-    )
-    .get(userId) as Record<string, unknown> | undefined;
+  const profileRow = profileRes.data as Record<string, unknown> | null;
+  const roleCandidate = String(roleRes.data?.role || 'member') as PlatformRole;
+  const role: PlatformRole = VALID_ROLES.has(roleCandidate) ? roleCandidate : 'member';
+  const accountState = (String(profileRow?.account_state || 'onboarding_incomplete') as AccountState);
+  const onboardingStep = Number(profileRow?.onboarding_step || 1);
+
+  if (!profileRow && !email) {
+    return null;
+  }
 
   let profile: UserProfile | null = null;
   if (profileRow) {
-    const skills = db
-      .prepare(
-        `SELECT ps.skill_id, sk.name as skill_name, sc.name as category_name, ps.proficiency, ps.experience_type
-         FROM profile_skills ps
-         JOIN skills sk ON sk.id = ps.skill_id
-         JOIN skill_categories sc ON sc.id = sk.category_id
-         WHERE ps.user_id = ?
-         ORDER BY sc.sort_order, sk.name`,
-      )
-      .all(userId) as Array<{
-      skill_id: string;
-      skill_name: string;
-      category_name: string;
-      proficiency: 'Beginner' | 'Intermediate' | 'Advanced' | 'Expert';
-      experience_type: 'practical' | 'learning';
-    }>;
+    const instId = (profileRow.institution_id as string | null) ?? null;
+    const progId = (profileRow.programme_id as string | null) ?? null;
+
+    const [instRes, progRes, skillsMetaRes, catsRes] = await Promise.all([
+      instId ? sb.from('institutions').select('name').eq('id', instId).maybeSingle() : Promise.resolve({ data: null }),
+      progId ? sb.from('programmes').select('name').eq('id', progId).maybeSingle() : Promise.resolve({ data: null }),
+      (psRes.data || []).length > 0
+        ? sb
+            .from('skills')
+            .select('id, name, category_id')
+            .in(
+              'id',
+              (psRes.data || []).map((s) => String(s.skill_id)),
+            )
+        : Promise.resolve({ data: [] }),
+      (psRes.data || []).length > 0
+        ? sb.from('skill_categories').select('id, name, sort_order')
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const catMap = new Map(
+      (catsRes.data || []).map((c) => [
+        String(c.id),
+        { name: String(c.name), sortOrder: Number(c.sort_order || 0) },
+      ]),
+    );
+    const skillMap = new Map(
+      (skillsMetaRes.data || []).map((s) => [
+        String(s.id),
+        {
+          name: String(s.name),
+          categoryName: catMap.get(String(s.category_id))?.name || 'General',
+          sortOrder: catMap.get(String(s.category_id))?.sortOrder || 0,
+        },
+      ]),
+    );
+
+    const skills = (psRes.data || [])
+      .map((ps) => {
+        const meta = skillMap.get(String(ps.skill_id));
+        if (!meta) return null;
+        return {
+          skillId: String(ps.skill_id),
+          skillName: meta.name,
+          categoryName: meta.categoryName,
+          proficiency: ps.proficiency as 'Beginner' | 'Intermediate' | 'Advanced' | 'Expert',
+          experienceType: ps.experience_type as 'practical' | 'learning',
+          _sort: meta.sortOrder,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => a._sort - b._sort || a.skillName.localeCompare(b.skillName))
+      .map(({ _sort: _ignored, ...rest }) => rest);
+
+    const settingsRow = settingsRes.data as Record<string, unknown> | null;
+    const verificationStatus =
+      (verificationRes.data?.status as 'unverified' | 'pending' | 'verified' | 'rejected' | undefined) ||
+      (profileRow.institution_verified ? 'verified' : 'unverified');
 
     profile = {
       userId: String(profileRow.user_id),
-      username: String(profileRow.username),
+      username: String(profileRow.username || ''),
       fullName: String(profileRow.full_name || ''),
       displayName: String(profileRow.display_name || ''),
       avatarUrl: (profileRow.avatar_url as string | null) ?? null,
@@ -152,62 +251,45 @@ export function getHydratedUser(userId: string): AuthenticatedUser | null {
       city: String(profileRow.city || ''),
       bio: String(profileRow.bio || ''),
       isIndependent: Boolean(profileRow.is_independent),
-      institutionId: (profileRow.institution_id as string | null) ?? null,
-      institutionName: (profileRow.institution_name as string | null) ?? null,
-      programmeId: (profileRow.programme_id as string | null) ?? null,
-      programmeName: (profileRow.programme_name as string | null) ?? null,
+      institutionId: instId,
+      institutionName: (instRes.data?.name as string | null) ?? null,
+      programmeId: progId,
+      programmeName: (progRes.data?.name as string | null) ?? null,
       academicLevel: String(profileRow.academic_level || ''),
       experienceLevel: String(profileRow.experience_level || ''),
       specialisation: String(profileRow.specialisation || ''),
-      areasOfInterest: safeJsonArray(profileRow.areas_of_interest as string),
+      areasOfInterest: toStringArray(profileRow.areas_of_interest),
       githubUrl: String(profileRow.github_url || ''),
       linkedinUrl: String(profileRow.linkedin_url || ''),
       portfolioUrl: String(profileRow.portfolio_url || ''),
-      preferredCategories: safeJsonArray(profileRow.preferred_categories as string),
+      preferredCategories: toStringArray(profileRow.preferred_categories),
       availability: String(profileRow.availability || ''),
       collaborationArrangement: String(profileRow.collaboration_arrangement || ''),
       projectIntent: (profileRow.project_intent as 'join' | 'lead' | 'both') || 'both',
-      professionalInterests: safeJsonArray(profileRow.professional_interests as string),
-      achievements: safeJsonArray(profileRow.achievements as string),
+      professionalInterests: toStringArray(profileRow.professional_interests),
+      achievements: toStringArray(profileRow.achievements),
       institutionVerified: Boolean(profileRow.institution_verified),
-      verificationStatus:
-        (profileRow.verification_status as 'unverified' | 'pending' | 'verified' | 'rejected') ||
-        (profileRow.institution_verified ? 'verified' : 'unverified'),
-      showLocation: profileRow.show_location === undefined ? true : Boolean(profileRow.show_location),
-      showInstitution: profileRow.show_institution === undefined ? true : Boolean(profileRow.show_institution),
-      showLinks: profileRow.show_links === undefined ? true : Boolean(profileRow.show_links),
+      verificationStatus,
+      showLocation: settingsRow?.show_location !== undefined ? Boolean(settingsRow.show_location) : true,
+      showInstitution:
+        settingsRow?.show_institution !== undefined ? Boolean(settingsRow.show_institution) : true,
+      showLinks: settingsRow?.show_links !== undefined ? Boolean(settingsRow.show_links) : true,
       allowDirectMessages:
-        (profileRow.allow_direct_messages as 'everyone' | 'connections_only') || 'everyone',
-      skills: skills.map((s) => ({
-        skillId: s.skill_id,
-        skillName: s.skill_name,
-        categoryName: s.category_name,
-        proficiency: s.proficiency,
-        experienceType: s.experience_type,
-      })),
-      createdAt: String(profileRow.created_at),
+        settingsRow?.allow_direct_messages === 'connections_only' ? 'connections_only' : 'everyone',
+      skills,
+      createdAt: String(profileRow.created_at || new Date().toISOString()),
     };
   }
 
   return {
-    id: userRow.id,
-    email: userRow.email,
-    accountState: userRow.account_state,
-    role: userRow.role,
-    authProvider: userRow.auth_provider,
-    onboardingStep: userRow.onboarding_step,
+    id: userId,
+    email: email || `${userId}@no-email.local`,
+    accountState,
+    role,
+    authProvider,
+    onboardingStep,
     profile,
   };
-}
-
-export function safeJsonArray(val: string | null | undefined): string[] {
-  if (!val) return [];
-  try {
-    const parsed = JSON.parse(val);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
 }
 
 export function extractSessionToken(req: Request): string | undefined {
@@ -224,7 +306,6 @@ export function verifyCsrf(req: Request, res: Response, next: NextFunction): voi
     next();
     return;
   }
-  // Allow Bearer-only API requests or same-origin / X-Requested-With requests
   const hasBearer = req.headers.authorization?.startsWith('Bearer ');
   const hasCustomHeader = req.headers['x-requested-with'] === 'XMLHttpRequest';
   const origin = req.headers.origin;
@@ -248,178 +329,102 @@ export function verifyCsrf(req: Request, res: Response, next: NextFunction): voi
   res.status(403).json({ error: 'Cross-site request blocked.' });
 }
 
-function makeUniqueLocalUsername(base: string, userId: string): string {
+async function makeUniqueSupabaseUsername(base: string, userId: string): Promise<string> {
+  const adminSb = createSupabaseServerAdminClient();
   const clean = slugify(base).replace(/-/g, '_').slice(0, 18) || 'dev';
   const suffix = userId.replace(/-/g, '').slice(0, 6).toLowerCase();
   let candidate = `${clean}_${suffix}`;
-  let counter = 1;
-  while (db.prepare('SELECT 1 FROM profiles WHERE username = ?').get(candidate)) {
-    candidate = `${clean.slice(0, 14)}_${suffix}_${counter++}`;
+  if (!adminSb) return candidate;
+
+  for (let counter = 1; counter <= 10; counter++) {
+    const { data } = await adminSb.from('profiles').select('user_id').eq('username', candidate).maybeSingle();
+    if (!data) return candidate;
+    candidate = `${clean.slice(0, 14)}_${suffix}_${counter}`;
   }
-  return candidate;
+  return `${clean.slice(0, 10)}_${suffix}_${Date.now().toString(36).slice(-4)}`;
 }
 
 /**
- * Ensures a local SQLite user/profile row exists for a verified Supabase Auth user,
- * strictly keyed by the verified `authUser.id`. Never bypasses onboarding, never
- * grants administrative roles, and never reactivates suspended/deactivated accounts.
+ * Ensures initial Supabase `profiles`, `user_roles`, `user_settings`, and
+ * `notification_preferences` rows exist for a verified Supabase Auth user.
+ * Never grants elevated roles and never reactivates suspended/deactivated accounts.
  */
-async function ensureLocalUserFromSupabase(
+async function ensureSupabaseUserRows(
   authUser: SupabaseUser,
   accessToken: string,
-): Promise<{ user: AuthenticatedUser | null; conflict?: boolean }> {
+): Promise<AuthenticatedUser | null> {
   const normalizedEmail = (authUser.email || `${authUser.id}@no-email.local`).trim().toLowerCase();
   const provider: 'google' | 'email' =
     authUser.app_metadata?.provider === 'google' ? 'google' : 'email';
 
-  let existingById = db
-    .prepare('SELECT id, email, account_state, onboarding_step FROM users WHERE id = ?')
-    .get(authUser.id) as
-    | { id: string; email: string; account_state: AccountState; onboarding_step: number }
-    | undefined;
-
-  if (!existingById) {
-    const emailConflict = db
-      .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ?')
-      .get(normalizedEmail, authUser.id) as { id: string } | undefined;
-
-    if (emailConflict) {
-      return { user: null, conflict: true };
-    }
-
-    const meta = authUser.user_metadata || {};
-    const fullName = String(meta.full_name || meta.name || '').trim();
-    const displayName = fullName || normalizedEmail.split('@')[0] || 'Developer';
-    const avatarUrl =
-      typeof meta.avatar_url === 'string'
-        ? meta.avatar_url
-        : typeof meta.picture === 'string'
-          ? meta.picture
-          : null;
-    const username = makeUniqueLocalUsername(normalizedEmail.split('@')[0] || displayName, authUser.id);
-
-    db.prepare(`
-      INSERT OR IGNORE INTO users (id, email, password_hash, auth_provider, account_state, onboarding_step)
-      VALUES (?, ?, NULL, ?, 'onboarding_incomplete', 1)
-    `).run(authUser.id, normalizedEmail, provider);
-
-    db.prepare(`INSERT OR IGNORE INTO user_roles (user_id, role) VALUES (?, 'member')`).run(authUser.id);
-
-    db.prepare(`
-      INSERT OR IGNORE INTO profiles (user_id, username, full_name, display_name, avatar_url, is_independent)
-      VALUES (?, ?, ?, ?, ?, 1)
-    `).run(authUser.id, username, fullName, displayName, avatarUrl);
-
-    db.prepare(`INSERT OR IGNORE INTO user_settings (user_id) VALUES (?)`).run(authUser.id);
-    db.prepare(`INSERT OR IGNORE INTO notification_preferences (user_id) VALUES (?)`).run(authUser.id);
-
-    existingById = db
-      .prepare('SELECT id, email, account_state, onboarding_step FROM users WHERE id = ?')
-      .get(authUser.id) as
-      | { id: string; email: string; account_state: AccountState; onboarding_step: number }
-      | undefined;
-  }
-
-  // Reconcile authoritative state and profile fields from Supabase under RLS when available
-  const userSb = createSupabaseServerUserClient(accessToken);
-  if (userSb && existingById) {
+  const adminSb = createSupabaseServerAdminClient();
+  if (adminSb) {
     try {
-      const { data: sbProfile } = await userSb
+      const { data: existingProfile } = await adminSb
         .from('profiles')
-        .select(
-          'full_name, display_name, avatar_url, country, city, bio, is_independent, academic_level, experience_level, specialisation, areas_of_interest, github_url, linkedin_url, portfolio_url, preferred_categories, availability, collaboration_arrangement, project_intent, professional_interests, account_state, onboarding_step',
-        )
+        .select('user_id')
         .eq('user_id', authUser.id)
         .maybeSingle();
 
-      if (sbProfile) {
-        const sbState = sbProfile.account_state as AccountState | undefined;
-        // Always honour restricted states from either store (never auto-reactivate)
-        let nextState: AccountState = existingById.account_state;
-        if (sbState === 'suspended' || sbState === 'deactivated') {
-          nextState = sbState;
-        } else if (
-          existingById.account_state !== 'suspended' &&
-          existingById.account_state !== 'deactivated' &&
-          sbState === 'active'
-        ) {
-          nextState = 'active';
-        }
-
-        const nextStep = Math.max(
-          Number(existingById.onboarding_step || 1),
-          Number(sbProfile.onboarding_step || 1),
-        );
-
-        if (nextState !== existingById.account_state || nextStep !== existingById.onboarding_step) {
-          db.prepare(
-            `UPDATE users SET account_state = ?, onboarding_step = ?, updated_at = datetime('now') WHERE id = ?`,
-          ).run(nextState, nextStep, authUser.id);
-        }
-
-        // Fill empty local profile fields from Supabase profile so refresh/navigation stays consistent
-        db.prepare(`
-          UPDATE profiles
-          SET full_name = CASE WHEN full_name = '' AND ? <> '' THEN ? ELSE full_name END,
-              display_name = CASE WHEN display_name = '' AND ? <> '' THEN ? ELSE display_name END,
-              avatar_url = COALESCE(avatar_url, ?),
-              country = CASE WHEN country = '' AND ? <> '' THEN ? ELSE country END,
-              city = CASE WHEN city = '' AND ? <> '' THEN ? ELSE city END,
-              bio = CASE WHEN bio = '' AND ? <> '' THEN ? ELSE bio END,
-              updated_at = datetime('now')
-          WHERE user_id = ?
-        `).run(
-          String(sbProfile.full_name || ''),
-          String(sbProfile.full_name || ''),
-          String(sbProfile.display_name || ''),
-          String(sbProfile.display_name || ''),
-          (sbProfile.avatar_url as string | null) ?? null,
-          String(sbProfile.country || ''),
-          String(sbProfile.country || ''),
-          String(sbProfile.city || ''),
-          String(sbProfile.city || ''),
-          String(sbProfile.bio || ''),
-          String(sbProfile.bio || ''),
+      if (!existingProfile) {
+        const meta = authUser.user_metadata || {};
+        const fullName = String(meta.full_name || meta.name || '').trim();
+        const displayName = fullName || normalizedEmail.split('@')[0] || 'Developer';
+        const avatarUrl =
+          typeof meta.avatar_url === 'string'
+            ? meta.avatar_url
+            : typeof meta.picture === 'string'
+              ? meta.picture
+              : null;
+        const username = await makeUniqueSupabaseUsername(
+          normalizedEmail.split('@')[0] || displayName,
           authUser.id,
         );
+
+        await adminSb.from('profiles').insert({
+          user_id: authUser.id,
+          username,
+          full_name: fullName,
+          display_name: displayName,
+          avatar_url: avatarUrl,
+          is_independent: true,
+          account_state: 'onboarding_incomplete',
+          onboarding_step: 1,
+        });
       }
+
+      const [roleRow, settingsRow, notifRow] = await Promise.all([
+        adminSb.from('user_roles').select('user_id').eq('user_id', authUser.id).maybeSingle(),
+        adminSb.from('user_settings').select('user_id').eq('user_id', authUser.id).maybeSingle(),
+        adminSb.from('notification_preferences').select('user_id').eq('user_id', authUser.id).maybeSingle(),
+      ]);
+
+      const inserts: PromiseLike<unknown>[] = [];
+      if (!roleRow.data) {
+        inserts.push(adminSb.from('user_roles').insert({ user_id: authUser.id, role: 'member' }));
+      }
+      if (!settingsRow.data) {
+        inserts.push(adminSb.from('user_settings').insert({ user_id: authUser.id }));
+      }
+      if (!notifRow.data) {
+        inserts.push(adminSb.from('notification_preferences').insert({ user_id: authUser.id }));
+      }
+      if (inserts.length > 0) await Promise.all(inserts);
     } catch {
-      // Do not fail auth resolution if profile sync query experiences a transient error
+      // Proceed to hydrate whatever exists in Supabase
     }
   }
 
-  return { user: getHydratedUser(authUser.id) };
+  return getHydratedUser(authUser.id, {
+    email: normalizedEmail,
+    authProvider: provider,
+    accessToken,
+  });
 }
 
 export function attachAuth(req: AuthedRequest, _res: Response, next: NextFunction): void {
   const token = extractSessionToken(req);
   if (!token) {
-    next();
-    return;
-  }
-
-  // 1. Check local SQLite session token first (email/password cookie or bearer session)
-  const localRow = db
-    .prepare(
-      `SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > datetime('now')`,
-    )
-    .get(hashSessionToken(token)) as { user_id: string } | undefined;
-
-  if (localRow) {
-    const user = getHydratedUser(localRow.user_id);
-    if (user) {
-      req.authUser = user;
-      req.sessionToken = token;
-    }
-    next();
-    return;
-  }
-
-  // 2. Otherwise verify Bearer token as a Supabase Auth JWT
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    req.authErrorCode = 'SESSION_EXPIRED';
-    req.authErrorMessage = 'Your session has expired. Please sign in again.';
     next();
     return;
   }
@@ -451,18 +456,12 @@ export function attachAuth(req: AuthedRequest, _res: Response, next: NextFunctio
         return;
       }
 
-      const { user, conflict } = await ensureLocalUserFromSupabase(data.user, token);
-      if (conflict) {
-        req.authErrorCode = 'ACCOUNT_EMAIL_CONFLICT';
-        req.authErrorMessage =
-          'An account with this email already exists with a different authentication identity.';
-        next();
-        return;
-      }
+      const user = await ensureSupabaseUserRows(data.user, token);
       if (user) {
         req.authUser = user;
         req.supabaseUser = data.user;
         req.supabaseAccessToken = token;
+        req.sessionToken = token;
       }
       next();
     })
@@ -529,7 +528,7 @@ export function requireActiveMember(req: AuthedRequest, res: Response, next: Nex
 }
 
 export function requireRole(allowedRoles: PlatformRole[]) {
-  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+  return async (req: AuthedRequest, res: Response, next: NextFunction): Promise<void> => {
     if (!req.authUser) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -538,17 +537,37 @@ export function requireRole(allowedRoles: PlatformRole[]) {
       res.status(403).json({ error: 'Account must be active.' });
       return;
     }
-    // Always re-read authoritative role from DB
-    const roleRow = db
-      .prepare('SELECT role FROM user_roles WHERE user_id = ?')
-      .get(req.authUser.id) as { role: PlatformRole } | undefined;
-    const role = roleRow?.role ?? 'member';
-    if (!allowedRoles.includes(role)) {
-      res.status(403).json({ error: 'Insufficient administrative permissions.' });
+
+    const roleClient =
+      createSupabaseServerAdminClient() ||
+      (req.supabaseAccessToken ? createSupabaseServerUserClient(req.supabaseAccessToken) : null);
+
+    if (!roleClient) {
+      res.status(503).json({ error: 'Database service (Supabase) is not configured on the server.' });
       return;
     }
-    req.authUser.role = role;
-    next();
+
+    try {
+      const { data, error } = await roleClient
+        .from('user_roles')
+        .select('role')
+        .eq('user_id', req.authUser.id)
+        .maybeSingle();
+      if (error) {
+        res.status(500).json({ error: 'Unable to verify administrative permissions.' });
+        return;
+      }
+      const candidate = data?.role as PlatformRole | undefined;
+      const role: PlatformRole = candidate && VALID_ROLES.has(candidate) ? candidate : 'member';
+      if (!allowedRoles.includes(role)) {
+        res.status(403).json({ error: 'Insufficient administrative permissions.' });
+        return;
+      }
+      req.authUser.role = role;
+      next();
+    } catch {
+      res.status(500).json({ error: 'Unable to verify administrative permissions.' });
+    }
   };
 }
 

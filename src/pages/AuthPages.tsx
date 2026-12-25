@@ -365,6 +365,10 @@ export function OAuthCallbackPage() {
     const accessToken = hashParams.get('access_token');
     const refreshToken = hashParams.get('refresh_token');
 
+    const storedNext = sessionStorage.getItem('devbuild_auth_next') || '';
+    const rawNext = params.get('next') || storedNext;
+    const safeNext = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '';
+
     const routeByUserState = (hydrated: AuthenticatedUser) => {
       if (hydrated.accountState === 'suspended') {
         setError(
@@ -378,8 +382,9 @@ export function OAuthCallbackPage() {
         );
         return;
       }
+      sessionStorage.removeItem('devbuild_auth_next');
       if (hydrated.accountState === 'active') {
-        navigate('/app/dashboard', { replace: true });
+        navigate(safeNext || '/app/dashboard', { replace: true });
       } else {
         navigate('/onboarding', { replace: true });
       }

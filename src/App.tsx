@@ -494,17 +494,17 @@ export default function App() {
           <Route
             path="/admin/roles"
             element={
-              <RequireStaff>
+              <RequireAdmin>
                 <AdminRolesPage />
-              </RequireStaff>
+              </RequireAdmin>
             }
           />
           <Route
             path="/admin/audit-logs"
             element={
-              <RequireStaff>
+              <RequireAdmin>
                 <AdminAuditLogsPage />
-              </RequireStaff>
+              </RequireAdmin>
             }
           />
           <Route
@@ -518,9 +518,9 @@ export default function App() {
           <Route
             path="/admin/settings"
             element={
-              <RequireStaff>
+              <RequireAdmin>
                 <AdminSettingsPage />
-              </RequireStaff>
+              </RequireAdmin>
             }
           />
 

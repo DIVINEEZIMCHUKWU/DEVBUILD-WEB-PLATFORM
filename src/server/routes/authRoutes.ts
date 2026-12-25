@@ -1,138 +1,219 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
-import { db, recordAuditLog, slugify, uid } from '../db.ts';
-import { createSupabaseServerAnonClient, getSupabaseServerConfig } from '../supabase.ts';
+import { recordAuditLog, requireSupabaseAdmin, slugify } from '../helpers.ts';
+import {
+  createSupabaseServerAdminClient,
+  createSupabaseServerAnonClient,
+  getSupabaseServerConfig,
+} from '../supabase.ts';
 import { CURRENT_POLICY_VERSIONS } from '../../shared/types.ts';
 import {
   clearSessionCookie,
-  createSessionCookie,
+  getAuthCookieOptions,
   getHydratedUser,
-  hashPassword,
   requireActiveMember,
   requireAuth,
-  verifyPassword,
+  setSupabaseSessionCookie,
   type AuthedRequest,
 } from '../auth.ts';
 
 const router = Router();
 
-function ensureUniqueUsername(base: string): string {
-  const clean = slugify(base).replace(/-/g, '_') || 'dev';
-  let candidate = clean.slice(0, 24);
-  let suffix = 1;
-  while (db.prepare('SELECT 1 FROM profiles WHERE username = ?').get(candidate)) {
-    candidate = `${clean.slice(0, 20)}_${suffix++}`;
+async function ensureUniqueUsername(base: string, userId: string): Promise<string> {
+  const adminSb = createSupabaseServerAdminClient();
+  const clean = slugify(base).replace(/-/g, '_').slice(0, 18) || 'dev';
+  const suffix = userId.replace(/-/g, '').slice(0, 6).toLowerCase();
+  let candidate = `${clean}_${suffix}`;
+  if (!adminSb) return candidate;
+
+  for (let i = 1; i <= 10; i++) {
+    const { data } = await adminSb.from('profiles').select('user_id').eq('username', candidate).maybeSingle();
+    if (!data) return candidate;
+    candidate = `${clean.slice(0, 14)}_${suffix}_${i}`;
   }
-  return candidate;
+  return `${clean.slice(0, 10)}_${suffix}_${Date.now().toString(36).slice(-4)}`;
 }
 
-function createInitialUserRecords(params: {
+async function ensureInitialSupabaseUserRecords(params: {
+  userId: string;
   email: string;
-  passwordHash: string | null;
-  authProvider: 'google' | 'email';
-  googleSub?: string | null;
   fullName?: string;
   avatarUrl?: string | null;
-}): string {
-  const userId = uid();
-  const displayName = params.fullName?.trim() || params.email.split('@')[0];
-  const username = ensureUniqueUsername(displayName);
+}): Promise<void> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return;
 
-  // Check if this is the very first user on the platform — if so, allow super_admin claim or keep as member until claimed
-  db.prepare(`
-    INSERT INTO users (id, email, password_hash, auth_provider, google_sub, account_state, onboarding_step)
-    VALUES (?, ?, ?, ?, ?, 'onboarding_incomplete', 1)
-  `).run(userId, params.email.toLowerCase(), params.passwordHash, params.authProvider, params.googleSub ?? null);
+  const { data: existingProfile } = await adminSb
+    .from('profiles')
+    .select('user_id')
+    .eq('user_id', params.userId)
+    .maybeSingle();
 
-  db.prepare(`INSERT INTO user_roles (user_id, role) VALUES (?, 'member')`).run(userId);
+  if (!existingProfile) {
+    const displayName = params.fullName?.trim() || params.email.split('@')[0] || 'Developer';
+    const username = await ensureUniqueUsername(displayName, params.userId);
+    await adminSb.from('profiles').insert({
+      user_id: params.userId,
+      username,
+      full_name: params.fullName?.trim() || '',
+      display_name: displayName,
+      avatar_url: params.avatarUrl ?? null,
+      is_independent: true,
+      account_state: 'onboarding_incomplete',
+      onboarding_step: 1,
+    });
+  }
 
-  db.prepare(`
-    INSERT INTO profiles (user_id, username, full_name, display_name, avatar_url)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(userId, username, params.fullName || '', displayName, params.avatarUrl ?? null);
+  const [roleRow, settingsRow, notifRow] = await Promise.all([
+    adminSb.from('user_roles').select('user_id').eq('user_id', params.userId).maybeSingle(),
+    adminSb.from('user_settings').select('user_id').eq('user_id', params.userId).maybeSingle(),
+    adminSb.from('notification_preferences').select('user_id').eq('user_id', params.userId).maybeSingle(),
+  ]);
 
-  db.prepare(`INSERT INTO user_settings (user_id) VALUES (?)`).run(userId);
-  db.prepare(`INSERT INTO notification_preferences (user_id) VALUES (?)`).run(userId);
-
-  return userId;
+  const ops: PromiseLike<unknown>[] = [];
+  if (!roleRow.data) ops.push(adminSb.from('user_roles').insert({ user_id: params.userId, role: 'member' }));
+  if (!settingsRow.data) ops.push(adminSb.from('user_settings').insert({ user_id: params.userId }));
+  if (!notifRow.data) ops.push(adminSb.from('notification_preferences').insert({ user_id: params.userId }));
+  if (ops.length > 0) await Promise.all(ops);
 }
 
 // Public platform config (safe fields only — never expose secrets or user PII)
-router.get('/public/config', (_req, res) => {
-  const settingsRows = db.prepare('SELECT key, value FROM platform_settings').all() as Array<{
-    key: string;
-    value: string;
-  }>;
-  const settings: Record<string, string> = {};
-  for (const r of settingsRows) settings[r.key] = r.value;
+router.get('/public/config', async (_req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
-  const flagRows = db.prepare('SELECT key, enabled FROM feature_flags').all() as Array<{
-    key: string;
-    enabled: number;
-  }>;
-  const flags: Record<string, boolean> = {};
-  for (const f of flagRows) flags[f.key] = Boolean(f.enabled);
+  try {
+    const [settingsRes, flagsRes, saRes] = await Promise.all([
+      adminSb.from('platform_settings').select('key, value'),
+      adminSb.from('feature_flags').select('key, enabled'),
+      adminSb.from('user_roles').select('user_id').eq('role', 'super_admin').limit(1),
+    ]);
 
-  const superAdminExists = Boolean(
-    db.prepare(`SELECT 1 FROM user_roles WHERE role = 'super_admin' LIMIT 1`).get(),
-  );
+    if (settingsRes.error || flagsRes.error || saRes.error) {
+      console.error(
+        '[DEVBUILD Public Config] Supabase query failed:',
+        settingsRes.error?.message || flagsRes.error?.message || saRes.error?.message,
+      );
+      res.status(500).json({ error: 'Unable to load platform configuration.' });
+      return;
+    }
 
-  const googleOAuthConfigured = Boolean(
-    process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET,
-  );
-  const superAdminBootstrapAvailable = Boolean(process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL?.trim());
-  const supabaseCfg = getSupabaseServerConfig();
+    const settings: Record<string, string> = {};
+    for (const s of settingsRes.data || []) settings[String(s.key)] = String(s.value);
 
-  res.json({
-    settings,
-    flags,
-    superAdminExists,
-    googleOAuthConfigured,
-    superAdminBootstrapAvailable,
-    supabaseConfigured: supabaseCfg.configured,
-    policyVersions: CURRENT_POLICY_VERSIONS,
-  });
+    const flags: Record<string, boolean> = {};
+    for (const f of flagsRes.data || []) flags[String(f.key)] = Boolean(f.enabled);
+
+    const superAdminExists = Boolean(saRes.data && saRes.data.length > 0);
+    const supabaseCfg = getSupabaseServerConfig();
+    const googleOAuthConfigured = Boolean(
+      (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) || supabaseCfg.configured,
+    );
+    const superAdminBootstrapAvailable = Boolean(process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL?.trim());
+
+    res.json({
+      settings,
+      flags,
+      superAdminExists,
+      googleOAuthConfigured,
+      superAdminBootstrapAvailable,
+      supabaseConfigured: supabaseCfg.configured,
+      policyVersions: CURRENT_POLICY_VERSIONS,
+    });
+  } catch (err) {
+    console.error('[DEVBUILD Public Config] Unexpected error:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'Unable to load platform configuration.' });
+  }
 });
 
 // Public institutions & programmes (needed during onboarding and settings)
-router.get('/institutions', (_req, res) => {
-  const institutions = db
-    .prepare('SELECT * FROM institutions WHERE is_active = 1 ORDER BY name ASC')
-    .all();
-  const programmes = db
-    .prepare('SELECT * FROM programmes WHERE is_active = 1 ORDER BY name ASC')
-    .all();
-  res.json({ institutions, programmes });
+router.get('/institutions', async (_req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  try {
+    const [instRes, progRes] = await Promise.all([
+      adminSb.from('institutions').select('*').eq('is_active', true).order('name', { ascending: true }),
+      adminSb.from('programmes').select('*').eq('is_active', true).order('name', { ascending: true }),
+    ]);
+
+    if (instRes.error || progRes.error) {
+      console.error('[DEVBUILD Institutions] Query failed:', instRes.error?.message || progRes.error?.message);
+      res.status(500).json({ error: 'Unable to load institutions.' });
+      return;
+    }
+
+    res.json({
+      institutions: instRes.data || [],
+      programmes: progRes.data || [],
+    });
+  } catch (err) {
+    console.error('[DEVBUILD Institutions] Unexpected error:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'Unable to load institutions.' });
+  }
 });
 
 // Public / authenticated skills directory
-router.get('/skills', (req, res) => {
-  const q = String(req.query.q || '').trim().toLowerCase();
-  const categoryId = String(req.query.categoryId || '').trim();
-  const categories = db
-    .prepare('SELECT * FROM skill_categories ORDER BY sort_order ASC, name ASC')
-    .all();
+router.get('/skills', async (req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
-  let sql = `
-    SELECT s.id, s.category_id, sc.name as category_name, s.name, s.slug, s.is_active
-    FROM skills s
-    JOIN skill_categories sc ON sc.id = s.category_id
-    WHERE s.is_active = 1
-  `;
-  const params: string[] = [];
-  if (categoryId) {
-    sql += ' AND s.category_id = ?';
-    params.push(categoryId);
-  }
-  if (q) {
-    sql += ' AND (LOWER(s.name) LIKE ? OR LOWER(sc.name) LIKE ?)';
-    params.push(`%${q}%`, `%${q}%`);
-  }
-  sql += ' ORDER BY sc.sort_order ASC, s.name ASC';
+  try {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const categoryId = String(req.query.categoryId || '').trim();
 
-  const skills = db.prepare(sql).all(...params);
-  res.json({ categories, skills });
+    const [catRes, skillRes] = await Promise.all([
+      adminSb
+        .from('skill_categories')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .order('name', { ascending: true }),
+      adminSb.from('skills').select('id, category_id, name, slug, is_active').eq('is_active', true),
+    ]);
+
+    if (catRes.error || skillRes.error) {
+      console.error('[DEVBUILD Skills] Query failed:', catRes.error?.message || skillRes.error?.message);
+      res.status(500).json({ error: 'Unable to load skills.' });
+      return;
+    }
+
+    const categories = catRes.data || [];
+    const catMap = new Map(
+      categories.map((c) => [
+        String(c.id),
+        { name: String(c.name), sortOrder: Number(c.sort_order || 0) },
+      ]),
+    );
+
+    const skills = (skillRes.data || [])
+      .map((s) => {
+        const cat = catMap.get(String(s.category_id));
+        if (!cat) return null;
+        return {
+          id: String(s.id),
+          category_id: String(s.category_id),
+          category_name: cat.name,
+          name: String(s.name),
+          slug: String(s.slug),
+          is_active: Boolean(s.is_active),
+          _sort: cat.sortOrder,
+        };
+      })
+      .filter((s): s is NonNullable<typeof s> => Boolean(s))
+      .filter((s) => (!categoryId || s.category_id === categoryId))
+      .filter(
+        (s) =>
+          !q || s.name.toLowerCase().includes(q) || s.category_name.toLowerCase().includes(q),
+      )
+      .sort((a, b) => a._sort - b._sort || a.name.localeCompare(b.name))
+      .map(({ _sort: _ignored, ...rest }) => rest);
+
+    res.json({ categories, skills });
+  } catch (err) {
+    console.error('[DEVBUILD Skills] Unexpected error:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'Unable to load skills.' });
+  }
 });
 
 // Session restoration
@@ -144,18 +225,29 @@ router.get('/auth/me', (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
 });
 
-// Email + Password Registration
+// Email + Password Registration (Supabase Auth)
 const registerSchema = z.object({
   email: z.string().email().max(180),
   password: z.string().min(8).max(128),
   fullName: z.string().min(2).max(100),
 });
 
-router.post('/auth/register', (req, res) => {
-  const regOpen = db
-    .prepare(`SELECT value FROM platform_settings WHERE key = 'registration_open'`)
-    .get() as { value: string } | undefined;
-  if (regOpen?.value === 'false') {
+router.post('/auth/register', async (req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  const sbAnon = createSupabaseServerAnonClient();
+  if (!adminSb) return;
+  if (!sbAnon) {
+    res.status(503).json({ error: 'Supabase Auth is not configured on the server.' });
+    return;
+  }
+
+  const { data: regSetting } = await adminSb
+    .from('platform_settings')
+    .select('value')
+    .eq('key', 'registration_open')
+    .maybeSingle();
+
+  if (regSetting?.value === 'false') {
     res.status(403).json({ error: 'New user registrations are currently paused by administrators.' });
     return;
   }
@@ -167,32 +259,58 @@ router.post('/auth/register', (req, res) => {
   }
 
   const email = parsed.data.email.trim().toLowerCase();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
-    // Avoid explicit enumeration details while preventing duplicate account
-    res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
+  const fullName = parsed.data.fullName.trim();
+
+  const { data: signUpData, error: signUpErr } = await sbAnon.auth.signUp({
+    email,
+    password: parsed.data.password,
+    options: { data: { full_name: fullName } },
+  });
+
+  if (signUpErr || !signUpData.user) {
+    const msg = signUpErr?.message || 'Unable to register account.';
+    const status = /already registered|already exists/i.test(msg) ? 409 : 400;
+    res.status(status).json({ error: msg });
     return;
   }
 
-  const userId = createInitialUserRecords({
+  await ensureInitialSupabaseUserRecords({
+    userId: signUpData.user.id,
     email,
-    passwordHash: hashPassword(parsed.data.password),
-    authProvider: 'email',
-    fullName: parsed.data.fullName.trim(),
+    fullName,
   });
 
-  createSessionCookie(res, userId);
-  const user = getHydratedUser(userId);
-  res.status(201).json({ user });
+  if (signUpData.session?.access_token) {
+    setSupabaseSessionCookie(res, signUpData.session.access_token, req);
+  }
+
+  const user = await getHydratedUser(signUpData.user.id, {
+    email,
+    authProvider: 'email',
+    accessToken: signUpData.session?.access_token,
+  });
+
+  res.status(201).json({
+    user,
+    emailConfirmationRequired: !signUpData.session,
+  });
 });
 
-// Email + Password Sign In
+// Email + Password Sign In (Supabase Auth)
 const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
 });
 
-router.post('/auth/sign-in', (req, res) => {
+router.post('/auth/sign-in', async (req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  const sbAnon = createSupabaseServerAnonClient();
+  if (!adminSb) return;
+  if (!sbAnon) {
+    res.status(503).json({ error: 'Supabase Auth is not configured on the server.' });
+    return;
+  }
+
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Valid email and password are required.' });
@@ -200,28 +318,38 @@ router.post('/auth/sign-in', (req, res) => {
   }
 
   const email = parsed.data.email.trim().toLowerCase();
-  const userRow = db
-    .prepare('SELECT id, password_hash, auth_provider, account_state FROM users WHERE email = ?')
-    .get(email) as
-    | { id: string; password_hash: string | null; auth_provider: string; account_state: string }
-    | undefined;
+  const { data: authData, error: authErr } = await sbAnon.auth.signInWithPassword({
+    email,
+    password: parsed.data.password,
+  });
 
-  if (!userRow || !userRow.password_hash || !verifyPassword(parsed.data.password, userRow.password_hash)) {
+  if (authErr || !authData.user || !authData.session?.access_token) {
     res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
 
-  if (userRow.account_state === 'deactivated') {
+  await ensureInitialSupabaseUserRecords({
+    userId: authData.user.id,
+    email,
+    fullName: String(authData.user.user_metadata?.full_name || ''),
+  });
+
+  const user = await getHydratedUser(authData.user.id, {
+    email,
+    authProvider: 'email',
+    accessToken: authData.session.access_token,
+  });
+
+  if (user?.accountState === 'deactivated') {
     res.status(403).json({ error: 'This account has been deactivated.' });
     return;
   }
 
-  createSessionCookie(res, userRow.id);
-  const user = getHydratedUser(userRow.id);
+  setSupabaseSessionCookie(res, authData.session.access_token, req);
   res.json({ user });
 });
 
-// Real Google OAuth 2.0 Initiation (when GOOGLE_CLIENT_ID is configured)
+// Direct Google OAuth 2.0 Initiation (optional fallback when GOOGLE_CLIENT_ID is set)
 router.get('/auth/google/url', (req, res) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
@@ -230,14 +358,7 @@ router.get('/auth/google/url', (req, res) => {
     return;
   }
   const state = crypto.randomBytes(24).toString('hex');
-  res.cookie('devguild_oauth_state', state, {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
-    maxAge: 600_000,
-    path: '/',
-  });
+  res.cookie('devguild_oauth_state', state, getAuthCookieOptions(req, 600_000));
   const redirectUri = `${appUrl.replace(/\/$/, '')}/auth/callback`;
   const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   url.searchParams.set('client_id', clientId);
@@ -248,118 +369,38 @@ router.get('/auth/google/url', (req, res) => {
   res.json({ configured: true, url: url.toString() });
 });
 
-// Real Google OAuth Callback Exchange (strictly verifies authorization code — no mock bypass)
+// Direct Google OAuth Callback (Supabase Auth is primary; direct endpoint requires real Google creds)
 const googleCallbackSchema = z.object({
   code: z.string().min(1),
   state: z.string().optional(),
 });
 
-router.post('/auth/google/callback', async (req, res) => {
+router.post('/auth/google/callback', async (_req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
     res.status(503).json({
       code: 'GOOGLE_NOT_CONFIGURED',
       error:
-        'Google OAuth is not configured on this server. Configure Supabase Google OAuth (recommended) or server GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET credentials.',
+        'Use Supabase Google OAuth for sign-in (configured on the client with VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY).',
     });
     return;
   }
 
-  const parsed = googleCallbackSchema.safeParse(req.body);
+  const parsed = googleCallbackSchema.safeParse(_req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Missing or invalid Google authorization code.' });
     return;
   }
 
-  // Validate CSRF state parameter against HttpOnly cookie
-  const cookieHeader = String(req.headers.cookie || '');
-  const stateMatch = cookieHeader.match(/(?:^|;\s*)devguild_oauth_state=([^;]+)/);
-  const expectedState = stateMatch ? decodeURIComponent(stateMatch[1]) : '';
-  if (!expectedState || !parsed.data.state || expectedState !== parsed.data.state) {
-    res.status(403).json({ error: 'Invalid or missing OAuth state parameter. Please restart sign-in.' });
-    return;
-  }
-
-  let email = '';
-  let fullName = '';
-  let googleSub: string | null = null;
-  let avatarUrl: string | null = null;
-
-  const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-  const redirectUri = `${appUrl.replace(/\/$/, '')}/auth/callback`;
-  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      code: parsed.data.code,
-      client_id: process.env.GOOGLE_CLIENT_ID,
-      client_secret: process.env.GOOGLE_CLIENT_SECRET,
-      redirect_uri: redirectUri,
-      grant_type: 'authorization_code',
-    }),
+  res.status(501).json({
+    error: 'Direct server-side Google OAuth exchange is deprecated. Please sign in using Supabase Auth Google OAuth.',
   });
-  if (!tokenRes.ok) {
-    res.status(401).json({ error: 'Google token exchange failed. Verify your redirect URI and OAuth credentials.' });
-    return;
-  }
-  const tokenJson = (await tokenRes.json()) as { access_token?: string };
-  if (!tokenJson.access_token) {
-    res.status(401).json({ error: 'Google did not return an access token.' });
-    return;
-  }
-  const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-    headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-  });
-  if (!profileRes.ok) {
-    res.status(401).json({ error: 'Failed to retrieve Google profile information.' });
-    return;
-  }
-  const gProfile = (await profileRes.json()) as {
-    sub: string;
-    email: string;
-    name?: string;
-    picture?: string;
-  };
-  email = gProfile.email.toLowerCase();
-  fullName = gProfile.name || email.split('@')[0];
-  googleSub = gProfile.sub;
-  avatarUrl = gProfile.picture ?? null;
-
-  let existing = db
-    .prepare('SELECT id, account_state FROM users WHERE email = ?')
-    .get(email) as { id: string; account_state: string } | undefined;
-
-  let userId: string;
-  if (existing) {
-    if (existing.account_state === 'deactivated') {
-      res.status(403).json({ error: 'This account has been deactivated.' });
-      return;
-    }
-    userId = existing.id;
-  } else {
-    const regOpen = db
-      .prepare(`SELECT value FROM platform_settings WHERE key = 'registration_open'`)
-      .get() as { value: string } | undefined;
-    if (regOpen?.value === 'false') {
-      res.status(403).json({ error: 'New user registrations are currently paused.' });
-      return;
-    }
-    userId = createInitialUserRecords({
-      email,
-      passwordHash: null,
-      authProvider: 'google',
-      googleSub,
-      fullName,
-      avatarUrl,
-    });
-  }
-
-  createSessionCookie(res, userId);
-  const user = getHydratedUser(userId);
-  res.json({ user });
 });
 
 // One-time owner-only bootstrap. The allowlisted address is configured server-side.
-router.post('/auth/claim-super-admin', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/auth/claim-super-admin', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const bootstrapEmail = (process.env.SUPER_ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
   if (!bootstrapEmail) {
     res.status(503).json({ error: 'First-run administrator setup is not configured on the server.' });
@@ -372,40 +413,49 @@ router.post('/auth/claim-super-admin', requireActiveMember, (req: AuthedRequest,
     return;
   }
 
-  let claimed = false;
-  try {
-    db.exec('BEGIN IMMEDIATE');
-    const existingAdmin = db.prepare(`SELECT 1 FROM user_roles WHERE role = 'super_admin' LIMIT 1`).get();
-    if (!existingAdmin) {
-      const update = db.prepare(`
-        UPDATE user_roles
-        SET role = 'super_admin', assigned_by = ?, updated_at = datetime('now')
-        WHERE user_id = ? AND role = 'member'
-      `).run(user.id, user.id);
-      claimed = Number(update.changes) === 1;
-    }
-    db.exec('COMMIT');
-  } catch {
-    try { db.exec('ROLLBACK'); } catch { /* transaction already closed */ }
-    res.status(409).json({ error: 'Administrator setup could not be completed. Please retry or contact support.' });
-    return;
-  }
-  if (!claimed) {
+  const { data: existingAdmin } = await adminSb
+    .from('user_roles')
+    .select('user_id')
+    .eq('role', 'super_admin')
+    .limit(1);
+
+  if (existingAdmin && existingAdmin.length > 0) {
     res.status(403).json({ error: 'A Super Administrator is already configured for this platform.' });
     return;
   }
-  recordAuditLog(user.id, 'SUPER_ADMIN_BOOTSTRAPPED', 'user', user.id, { email: user.email });
 
-  res.json({ user: getHydratedUser(user.id) });
+  const { error: upsertErr } = await adminSb.from('user_roles').upsert(
+    {
+      user_id: user.id,
+      role: 'super_admin',
+      assigned_by: user.id,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'user_id' },
+  );
+
+  if (upsertErr) {
+    res.status(500).json({ error: 'Administrator setup could not be completed. Please retry.' });
+    return;
+  }
+
+  recordAuditLog(user.id, 'SUPER_ADMIN_BOOTSTRAPPED', 'user', user.id, { email: user.email });
+  res.json({
+    user: await getHydratedUser(user.id, {
+      email: user.email,
+      authProvider: user.authProvider,
+      accessToken: req.supabaseAccessToken,
+    }),
+  });
 });
 
 // Sign Out
 router.post('/auth/sign-out', (req: AuthedRequest, res) => {
-  clearSessionCookie(res, req.sessionToken);
+  clearSessionCookie(res, req);
   res.json({ ok: true });
 });
 
-// Update password / account access
+// Update password / account access (Supabase Auth)
 const updatePasswordSchema = z.object({
   currentPassword: z.string().optional(),
   newPassword: z.string().min(8).max(128),
@@ -418,61 +468,63 @@ router.post('/auth/password', requireAuth, async (req: AuthedRequest, res) => {
     return;
   }
 
-  const row = db
-    .prepare('SELECT password_hash FROM users WHERE id = ?')
-    .get(req.authUser!.id) as { password_hash: string | null } | undefined;
-
   if (req.authUser!.authProvider !== 'email') {
     res.status(400).json({ error: 'Passwords for Google-authenticated accounts are managed by Google.' });
     return;
   }
 
-  if (req.supabaseAccessToken) {
-    if (!parsed.data.currentPassword) {
-      res.status(400).json({ error: 'Enter your current password to verify this change.' });
-      return;
-    }
-    const client = createSupabaseServerAnonClient();
-    if (!client) {
-      res.status(503).json({ error: 'Supabase password updates are not configured on the server.' });
-      return;
-    }
-    const { error: verifyError } = await client.auth.signInWithPassword({
-      email: req.authUser!.email,
-      password: parsed.data.currentPassword,
-    });
-    if (verifyError) {
-      res.status(400).json({ error: 'Current password is incorrect.' });
-      return;
-    }
-    const { error: updateError } = await client.auth.updateUser({ password: parsed.data.newPassword });
-    if (updateError) {
-      res.status(400).json({ error: 'Supabase could not update the password. Please try again.' });
-      return;
-    }
+  if (!parsed.data.currentPassword) {
+    res.status(400).json({ error: 'Enter your current password to verify this change.' });
+    return;
   }
 
-  if (row?.password_hash) {
-    if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
-      res.status(400).json({ error: 'Current password is incorrect.' });
-      return;
-    }
+  const adminSb = requireSupabaseAdmin(res);
+  const client = createSupabaseServerAnonClient();
+  if (!adminSb) return;
+  if (!client) {
+    res.status(503).json({ error: 'Supabase password updates are not configured on the server.' });
+    return;
   }
 
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    hashPassword(parsed.data.newPassword),
-    req.authUser!.id,
-  );
+  const { error: verifyError } = await client.auth.signInWithPassword({
+    email: req.authUser!.email,
+    password: parsed.data.currentPassword,
+  });
+  if (verifyError) {
+    res.status(400).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const { error: updateError } = await adminSb.auth.admin.updateUserById(req.authUser!.id, {
+    password: parsed.data.newPassword,
+  });
+  if (updateError) {
+    res.status(400).json({ error: 'Supabase could not update the password. Please try again.' });
+    return;
+  }
+
   res.json({ ok: true });
 });
 
-// Deactivate own account
-router.post('/auth/deactivate', requireAuth, (req: AuthedRequest, res) => {
+// Deactivate own account (Supabase PostgreSQL)
+router.post('/auth/deactivate', requireAuth, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  db.prepare(`UPDATE users SET account_state = 'deactivated', updated_at = datetime('now') WHERE id = ?`).run(userId);
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  const { error } = await adminSb
+    .from('profiles')
+    .update({ account_state: 'deactivated', updated_at: new Date().toISOString() })
+    .eq('user_id', userId);
+
+  if (error) {
+    console.error('[DEVBUILD Deactivate] Supabase update failed:', error.message);
+    res.status(500).json({ error: 'Unable to deactivate account right now.' });
+    return;
+  }
+
   recordAuditLog(userId, 'USER_SELF_DEACTIVATED', 'user', userId, {});
-  clearSessionCookie(res, req.sessionToken);
+  clearSessionCookie(res, req);
   res.json({ ok: true });
 });
 

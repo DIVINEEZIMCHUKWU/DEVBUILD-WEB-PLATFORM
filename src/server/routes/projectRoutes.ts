@@ -1,55 +1,156 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { createNotification, db, slugify, uid } from '../db.ts';
-import { requireActiveMember, safeJsonArray, sanitizeUrl, type AuthedRequest } from '../auth.ts';
+import { requireSupabaseAdmin, slugify } from '../helpers.ts';
+import { requireActiveMember, sanitizeUrl, type AuthedRequest } from '../auth.ts';
 import { broadcastToUser } from '../realtime.ts';
+import {
+  createSupabaseNotification,
+  createSupabaseServerAdminClient,
+  toStringArray,
+} from '../supabase.ts';
 
 const router = Router();
 
-function uniqueProjectSlug(title: string): string {
+async function notifyUser(params: {
+  userId: string;
+  type: string;
+  title: string;
+  body: string;
+  linkUrl?: string;
+  dedupeKey?: string;
+}): Promise<void> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return;
+  const id = await createSupabaseNotification(params);
+  if (id) {
+    broadcastToUser(params.userId, 'notification:new', { id, type: params.type });
+  }
+}
+
+async function uniqueProjectSlugSupabase(title: string): Promise<string> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) throw new Error('Supabase is not configured on the server.');
   const base = slugify(title) || 'project';
   let slug = base;
-  let i = 1;
-  while (db.prepare('SELECT 1 FROM projects WHERE slug = ?').get(slug)) {
-    slug = `${base}-${i++}`;
+  for (let i = 1; i < 100; i += 1) {
+    const { data } = await adminSb.from('projects').select('id').eq('slug', slug).maybeSingle();
+    if (!data) return slug;
+    slug = `${base}-${i}`;
   }
-  return slug;
+  return `${base}-${Date.now().toString(36)}`;
 }
 
-function getMembership(projectId: string, userId: string): { id: string; role: string; is_admin: number } | undefined {
-  return db
-    .prepare('SELECT id, role, is_admin FROM project_members WHERE project_id = ? AND user_id = ?')
-    .get(projectId, userId) as { id: string; role: string; is_admin: number } | undefined;
+async function getSupabaseMembership(
+  projectId: string,
+  userId: string,
+): Promise<{ id: string; role: string; is_admin: boolean } | null> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return null;
+  const { data } = await adminSb
+    .from('project_members')
+    .select('id, role, is_admin')
+    .eq('project_id', projectId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (!data) return null;
+  return { id: String(data.id), role: String(data.role), is_admin: Boolean(data.is_admin) };
 }
 
-// Public summary list for Landing Page Featured Projects (safe fields only — no private member details)
-router.get('/public/projects', (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT p.id, p.slug, p.title, p.summary, p.category, p.difficulty, p.expected_team_size,
-              p.estimated_duration, p.recruitment_status, p.is_featured, p.created_at,
-              (SELECT COUNT(*) FROM project_members pm WHERE pm.project_id = p.id) as member_count
-       FROM projects p
-       WHERE p.is_hidden = 0 AND p.visibility = 'public_summary' AND p.recruitment_status != 'archived'
-       ORDER BY p.is_featured DESC, p.created_at DESC
-       LIMIT 6`,
-    )
-    .all();
+async function getAuthorizedWorkspaceProjectSupabase(
+  slug: string,
+  userId: string,
+): Promise<
+  | { errorStatus: number; error: string }
+  | { proj: Record<string, unknown>; membership: { id: string; role: string; is_admin: boolean } }
+> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) {
+    return { errorStatus: 503, error: 'Database service (Supabase) is not configured on the server.' };
+  }
+  const { data: proj, error } = await adminSb
+    .from('projects')
+    .select('*')
+    .eq('slug', slug)
+    .eq('is_hidden', false)
+    .maybeSingle();
+  if (error) {
+    return { errorStatus: 500, error: 'Unable to load project workspace.' };
+  }
+  if (!proj) return { errorStatus: 404, error: 'Project not found.' };
+  const membership = await getSupabaseMembership(String(proj.id), userId);
+  if (!membership) {
+    return { errorStatus: 403, error: 'Access denied. Only authorized project members may access this workspace.' };
+  }
+  return { proj: proj as Record<string, unknown>, membership };
+}
 
-  const skillStmt = db.prepare(`
-    SELECT s.name FROM project_skills ps JOIN skills s ON s.id = ps.skill_id WHERE ps.project_id = ?
-  `);
+// Public summary list for Landing Page Featured Projects (safe fields only)
+router.get('/public/projects', async (_req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
-  const projects = (rows as Array<Record<string, unknown>>).map((r) => ({
-    ...r,
-    skills: (skillStmt.all(String(r.id)) as Array<{ name: string }>).map((s) => s.name),
-  }));
+  try {
+    const { data: rows, error } = await adminSb
+      .from('projects')
+      .select(
+        'id, slug, title, summary, category, difficulty, expected_team_size, estimated_duration, recruitment_status, is_featured, created_at',
+      )
+      .eq('is_hidden', false)
+      .eq('visibility', 'public_summary')
+      .neq('recruitment_status', 'archived')
+      .order('is_featured', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(6);
 
-  res.json({ projects });
+    if (error) {
+      console.error('[DEVBUILD Public Projects] Supabase query failed:', error.message);
+      res.status(500).json({ error: 'Unable to load public projects right now.' });
+      return;
+    }
+
+    const safeRows = rows || [];
+    const ids = safeRows.map((r) => String(r.id));
+    const memberCounts = new Map<string, number>();
+    const skillsByProj = new Map<string, string[]>();
+
+    if (ids.length > 0) {
+      const [membersRes, projSkillsRes, skillsRes] = await Promise.all([
+        adminSb.from('project_members').select('project_id').in('project_id', ids),
+        adminSb.from('project_skills').select('project_id, skill_id').in('project_id', ids),
+        adminSb.from('skills').select('id, name'),
+      ]);
+      for (const m of membersRes.data || []) {
+        const key = String(m.project_id);
+        memberCounts.set(key, (memberCounts.get(key) || 0) + 1);
+      }
+      const skillNames = new Map((skillsRes.data || []).map((s) => [String(s.id), String(s.name)]));
+      for (const ps of projSkillsRes.data || []) {
+        const name = skillNames.get(String(ps.skill_id));
+        if (!name) continue;
+        const key = String(ps.project_id);
+        const list = skillsByProj.get(key) || [];
+        list.push(name);
+        skillsByProj.set(key, list);
+      }
+    }
+
+    const projects = safeRows.map((r) => ({
+      ...r,
+      member_count: memberCounts.get(String(r.id)) || 0,
+      skills: skillsByProj.get(String(r.id)) || [],
+    }));
+    res.json({ projects });
+  } catch (err) {
+    console.error('[DEVBUILD Public Projects] Unexpected error:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'Unable to load public projects right now.' });
+  }
 });
 
 // Explore Projects (Active Members)
-router.get('/projects', requireActiveMember, (req: AuthedRequest, res) => {
+router.get('/projects', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
   const q = String(req.query.q || '').trim().toLowerCase();
   const category = String(req.query.category || '').trim();
@@ -61,122 +162,227 @@ router.get('/projects', requireActiveMember, (req: AuthedRequest, res) => {
   const limit = Math.min(24, Math.max(6, Number(req.query.limit || 12)));
   const offset = (page - 1) * limit;
 
-  let where = `p.is_hidden = 0 AND p.recruitment_status != 'archived'`;
-  const params: Array<string | number> = [];
+  try {
+    let query = adminSb
+      .from('projects')
+      .select('*')
+      .eq('is_hidden', false)
+      .neq('recruitment_status', 'archived')
+      .order('is_featured', { ascending: false })
+      .order('created_at', { ascending: false });
 
-  if (q) {
-    where += ` AND (LOWER(p.title) LIKE ? OR LOWER(p.summary) LIKE ? OR LOWER(p.tech_stack) LIKE ?)`;
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
-  }
-  if (category) {
-    where += ` AND p.category = ?`;
-    params.push(category);
-  }
-  if (difficulty) {
-    where += ` AND p.difficulty = ?`;
-    params.push(difficulty);
-  }
-  if (openOnly) {
-    where += ` AND p.recruitment_status = 'open'`;
-  }
-  if (skillId) {
-    where += ` AND EXISTS (SELECT 1 FROM project_skills ps WHERE ps.project_id = p.id AND ps.skill_id = ?)`;
-    params.push(skillId);
-  }
-  if (bookmarkedOnly) {
-    where += ` AND EXISTS (SELECT 1 FROM project_bookmarks pb WHERE pb.project_id = p.id AND pb.user_id = ?)`;
-    params.push(userId);
-  }
+    if (category) query = query.eq('category', category);
+    if (difficulty) query = query.eq('difficulty', difficulty);
+    if (openOnly) query = query.eq('recruitment_status', 'open');
 
-  const total = (
-    db.prepare(`SELECT COUNT(*) as c FROM projects p WHERE ${where}`).get(...params) as { c: number }
-  ).c;
+    const [projRes, profilesRes, membersRes, bookmarksRes, projSkillsRes, skillsRes] = await Promise.all([
+      query,
+      adminSb.from('profiles').select('user_id, display_name, full_name, username'),
+      adminSb.from('project_members').select('project_id'),
+      adminSb.from('project_bookmarks').select('project_id').eq('user_id', userId),
+      adminSb.from('project_skills').select('project_id, skill_id'),
+      adminSb.from('skills').select('id, name'),
+    ]);
 
-  const rows = db
-    .prepare(
-      `SELECT p.*, pr.display_name as owner_name, pr.username as owner_username,
-              (SELECT COUNT(*) FROM project_members pm WHERE pm.project_id = p.id) as member_count,
-              EXISTS(SELECT 1 FROM project_bookmarks pb WHERE pb.project_id = p.id AND pb.user_id = ?) as is_bookmarked
-       FROM projects p
-       JOIN profiles pr ON pr.user_id = p.owner_id
-       WHERE ${where}
-       ORDER BY p.is_featured DESC, p.created_at DESC
-       LIMIT ? OFFSET ?`,
-    )
-    .all(userId, ...params, limit, offset) as Array<Record<string, unknown>>;
+    if (projRes.error || !projRes.data) {
+      res.status(500).json({ error: projRes.error?.message || 'Unable to load projects.' });
+      return;
+    }
 
-  const skillStmt = db.prepare(`
-    SELECT s.id, s.name FROM project_skills ps JOIN skills s ON s.id = ps.skill_id WHERE ps.project_id = ?
-  `);
+    const profileMap = new Map(
+      (profilesRes.data || []).map((p) => [
+        String(p.user_id),
+        {
+          name: String(p.display_name || p.full_name || 'Member'),
+          username: String(p.username || 'member'),
+        },
+      ]),
+    );
+    const memberCounts = new Map<string, number>();
+    for (const m of membersRes.data || []) {
+      const key = String(m.project_id);
+      memberCounts.set(key, (memberCounts.get(key) || 0) + 1);
+    }
+    const bookmarkedSet = new Set((bookmarksRes.data || []).map((b) => String(b.project_id)));
+    const skillNames = new Map((skillsRes.data || []).map((s) => [String(s.id), String(s.name)]));
+    const skillIdsByProj = new Map<string, string[]>();
+    const skillNamesByProj = new Map<string, string[]>();
+    for (const ps of projSkillsRes.data || []) {
+      const key = String(ps.project_id);
+      const sId = String(ps.skill_id);
+      skillIdsByProj.set(key, [...(skillIdsByProj.get(key) || []), sId]);
+      const sName = skillNames.get(sId);
+      if (sName) skillNamesByProj.set(key, [...(skillNamesByProj.get(key) || []), sName]);
+    }
 
-  const projects = rows.map((r) => ({
-    id: String(r.id),
-    slug: String(r.slug),
-    title: String(r.title),
-    summary: String(r.summary),
-    category: String(r.category),
-    difficulty: String(r.difficulty),
-    expectedTeamSize: Number(r.expected_team_size),
-    memberCount: Number(r.member_count),
-    estimatedDuration: String(r.estimated_duration),
-    recruitmentStatus: String(r.recruitment_status),
-    visibility: String(r.visibility),
-    isFeatured: Boolean(r.is_featured),
-    isCompleted: Boolean(r.is_completed),
-    ownerId: String(r.owner_id),
-    ownerName: String(r.owner_name),
-    ownerUsername: String(r.owner_username),
-    techStack: safeJsonArray(r.tech_stack as string),
-    requiredRoles: safeJsonArray(r.required_roles as string),
-    skills: (skillStmt.all(String(r.id)) as Array<{ name: string }>).map((s) => s.name),
-    isBookmarked: Boolean(r.is_bookmarked),
-    createdAt: String(r.created_at),
-  }));
+    const filtered = projRes.data.filter((r) => {
+      const id = String(r.id);
+      if (bookmarkedOnly && !bookmarkedSet.has(id)) return false;
+      if (skillId && !(skillIdsByProj.get(id) || []).includes(skillId)) return false;
+      if (q) {
+        const tech = toStringArray(r.tech_stack).join(' ').toLowerCase();
+        const hay = `${String(r.title || '').toLowerCase()} ${String(r.summary || '').toLowerCase()} ${tech}`;
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
-  res.json({
-    projects,
-    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
-  });
+    const total = filtered.length;
+    const slice = filtered.slice(offset, offset + limit);
+    const projects = slice.map((r) => {
+      const id = String(r.id);
+      const owner = profileMap.get(String(r.owner_id)) || { name: 'Member', username: 'member' };
+      return {
+        id,
+        slug: String(r.slug),
+        title: String(r.title),
+        summary: String(r.summary),
+        category: String(r.category),
+        difficulty: String(r.difficulty),
+        expectedTeamSize: Number(r.expected_team_size),
+        memberCount: memberCounts.get(id) || 0,
+        estimatedDuration: String(r.estimated_duration),
+        recruitmentStatus: String(r.recruitment_status),
+        visibility: String(r.visibility),
+        isFeatured: Boolean(r.is_featured),
+        isCompleted: Boolean(r.is_completed),
+        ownerId: String(r.owner_id),
+        ownerName: owner.name,
+        ownerUsername: owner.username,
+        techStack: toStringArray(r.tech_stack),
+        requiredRoles: toStringArray(r.required_roles),
+        skills: skillNamesByProj.get(id) || [],
+        isBookmarked: bookmarkedSet.has(id),
+        createdAt: String(r.created_at),
+      };
+    });
+
+    res.json({
+      projects,
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load projects.' });
+  }
 });
 
 // My Teams & Applications Hub
-router.get('/teams', requireActiveMember, (req: AuthedRequest, res) => {
+router.get('/teams', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const createdProjects = db
-    .prepare(
-      `SELECT p.id, p.slug, p.title, p.category, p.difficulty, p.recruitment_status, p.expected_team_size, p.is_completed,
-              (SELECT COUNT(*) FROM project_members pm WHERE pm.project_id = p.id) as member_count,
-              (SELECT COUNT(*) FROM project_applications pa WHERE pa.project_id = p.id AND pa.status = 'pending') as pending_applications
-       FROM projects p
-       WHERE p.owner_id = ? AND p.is_hidden = 0
-       ORDER BY p.created_at DESC`,
-    )
-    .all(userId);
+  try {
+    const [ownedRes, membershipsRes, appsRes, profilesRes] = await Promise.all([
+      adminSb
+        .from('projects')
+        .select('id, slug, title, category, difficulty, recruitment_status, expected_team_size, is_completed, created_at')
+        .eq('owner_id', userId)
+        .eq('is_hidden', false)
+        .order('created_at', { ascending: false }),
+      adminSb
+        .from('project_members')
+        .select('project_id, role, joined_at')
+        .eq('user_id', userId)
+        .order('joined_at', { ascending: false }),
+      adminSb
+        .from('project_applications')
+        .select('*')
+        .eq('applicant_id', userId)
+        .order('created_at', { ascending: false }),
+      adminSb.from('profiles').select('user_id, display_name, full_name'),
+    ]);
 
-  const joinedProjects = db
-    .prepare(
-      `SELECT p.id, p.slug, p.title, p.category, p.difficulty, p.recruitment_status, p.is_completed, pm.role,
-              pr.display_name as owner_name,
-              (SELECT COUNT(*) FROM project_members pm2 WHERE pm2.project_id = p.id) as member_count
-       FROM project_members pm
-       JOIN projects p ON p.id = pm.project_id
-       JOIN profiles pr ON pr.user_id = p.owner_id
-       WHERE pm.user_id = ? AND p.owner_id != ? AND p.is_hidden = 0
-       ORDER BY pm.joined_at DESC`,
-    )
-    .all(userId, userId);
+    if (ownedRes.error || !ownedRes.data) {
+      res.status(500).json({ error: ownedRes.error?.message || 'Unable to load teams.' });
+      return;
+    }
 
-  const myApplications = db
-    .prepare(
-      `SELECT pa.*, p.title as project_title, p.slug as project_slug, p.category
-       FROM project_applications pa
-       JOIN projects p ON p.id = pa.project_id
-       WHERE pa.applicant_id = ?
-       ORDER BY pa.created_at DESC`,
-    )
-    .all(userId);
+    const joinedIds = (membershipsRes.data || []).map((m) => String(m.project_id));
+    const appProjIds = (appsRes.data || []).map((a) => String(a.project_id));
+    const allProjIds = Array.from(
+      new Set([
+        ...ownedRes.data.map((p) => String(p.id)),
+        ...joinedIds,
+        ...appProjIds,
+      ]),
+    );
 
-  res.json({ createdProjects, joinedProjects, myApplications });
+    const [allProjsRes, allMembersRes, pendingAppsRes] = allProjIds.length
+      ? await Promise.all([
+          adminSb
+            .from('projects')
+            .select('id, slug, title, owner_id, category, difficulty, recruitment_status, is_completed, is_hidden')
+            .in('id', allProjIds),
+          adminSb.from('project_members').select('project_id').in('project_id', allProjIds),
+          ownedRes.data.length > 0
+            ? adminSb
+                .from('project_applications')
+                .select('project_id')
+                .in('project_id', ownedRes.data.map((p) => String(p.id)))
+                .eq('status', 'pending')
+            : Promise.resolve({ data: [] }),
+        ])
+      : [{ data: [] }, { data: [] }, { data: [] }];
+
+    const projMap = new Map((allProjsRes.data || []).map((p) => [String(p.id), p]));
+    const profileNames = new Map(
+      (profilesRes.data || []).map((p) => [
+        String(p.user_id),
+        String(p.display_name || p.full_name || 'Member'),
+      ]),
+    );
+    const memberCounts = new Map<string, number>();
+    for (const m of allMembersRes.data || []) {
+      const k = String(m.project_id);
+      memberCounts.set(k, (memberCounts.get(k) || 0) + 1);
+    }
+    const pendingCounts = new Map<string, number>();
+    for (const a of pendingAppsRes.data || []) {
+      const k = String(a.project_id);
+      pendingCounts.set(k, (pendingCounts.get(k) || 0) + 1);
+    }
+
+    const createdProjects = ownedRes.data.map((p) => ({
+      ...p,
+      member_count: memberCounts.get(String(p.id)) || 0,
+      pending_applications: pendingCounts.get(String(p.id)) || 0,
+    }));
+
+    const joinedProjects = (membershipsRes.data || [])
+      .map((m) => {
+        const p = projMap.get(String(m.project_id));
+        if (!p || p.owner_id === userId || p.is_hidden) return null;
+        return {
+          id: p.id,
+          slug: p.slug,
+          title: p.title,
+          category: p.category,
+          difficulty: p.difficulty,
+          recruitment_status: p.recruitment_status,
+          is_completed: p.is_completed,
+          role: m.role,
+          owner_name: profileNames.get(String(p.owner_id)) || 'Member',
+          member_count: memberCounts.get(String(p.id)) || 0,
+        };
+      })
+      .filter(Boolean);
+
+    const myApplications = (appsRes.data || []).map((a) => {
+      const p = projMap.get(String(a.project_id));
+      return {
+        ...a,
+        relevant_skills: JSON.stringify(toStringArray(a.relevant_skills)),
+        project_title: p?.title || 'Project',
+        project_slug: p?.slug || '',
+        category: p?.category || '',
+      };
+    });
+
+    res.json({ createdProjects, joinedProjects, myApplications });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load teams.' });
+  }
 });
 
 // Create Project
@@ -198,170 +404,239 @@ const createProjectSchema = z.object({
   githubRepoUrl: z.string().max(300).optional().default(''),
 });
 
-router.post('/projects', requireActiveMember, (req: AuthedRequest, res) => {
-  const flag = db.prepare(`SELECT enabled FROM feature_flags WHERE key = 'project_creation'`).get() as
-    | { enabled: number }
-    | undefined;
-  if (flag && flag.enabled === 0) {
-    res.status(403).json({ error: 'Project creation is currently disabled by administrators.' });
-    return;
-  }
+router.post('/projects', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
   const parsed = createProjectSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Please complete all required project fields.' });
     return;
   }
-
   const d = parsed.data;
   const userId = req.authUser!.id;
-  const projectId = uid();
-  const slug = uniqueProjectSlug(d.title);
 
-  db.prepare(`
-    INSERT INTO projects (
-      id, slug, owner_id, title, summary, description, problem_statement, objectives,
-      category, difficulty, tech_stack, expected_team_size, required_roles,
-      estimated_duration, recruitment_status, visibility, github_repo_url
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    projectId,
-    slug,
-    userId,
-    d.title.trim(),
-    d.summary.trim(),
-    d.description.trim(),
-    d.problemStatement.trim(),
-    d.objectives.trim(),
-    d.category,
-    d.difficulty,
-    JSON.stringify(d.techStack),
-    d.expectedTeamSize,
-    JSON.stringify(d.requiredRoles),
-    d.estimatedDuration.trim(),
-    d.recruitmentStatus,
-    d.visibility,
-    sanitizeUrl(d.githubRepoUrl),
-  );
-
-  const insertSkill = db.prepare('INSERT OR IGNORE INTO project_skills (project_id, skill_id) VALUES (?, ?)');
-  for (const sId of d.requiredSkillIds) {
-    insertSkill.run(projectId, sId);
-  }
-
-  // Add owner to project_members
-  db.prepare(`
-    INSERT INTO project_members (id, project_id, user_id, role, is_admin)
-    VALUES (?, ?, ?, 'Project Owner', 1)
-  `).run(uid(), projectId, userId);
-
-  // Automatically create dedicated private project conversation
-  const convId = uid();
-  db.prepare(`
-    INSERT INTO conversations (id, type, name, project_id, created_by)
-    VALUES (?, 'project', ?, ?, ?)
-  `).run(convId, `${d.title.trim()} — Team Chat`, projectId, userId);
-
-  db.prepare(`
-    INSERT INTO conversation_members (conversation_id, user_id, is_admin)
-    VALUES (?, ?, 1)
-  `).run(convId, userId);
-
-  res.status(201).json({ id: projectId, slug });
-});
-
-// Get Project Details (Active Members)
-router.get('/projects/:slug', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const row = db
-    .prepare(
-      `SELECT p.*, pr.display_name as owner_name, pr.username as owner_username, pr.avatar_url as owner_avatar,
-              pr.specialisation as owner_specialisation,
-              EXISTS(SELECT 1 FROM project_bookmarks pb WHERE pb.project_id = p.id AND pb.user_id = ?) as is_bookmarked
-       FROM projects p
-       JOIN profiles pr ON pr.user_id = p.owner_id
-       WHERE p.slug = ? AND p.is_hidden = 0`,
-    )
-    .get(userId, req.params.slug) as Record<string, unknown> | undefined;
-
-  if (!row) {
-    res.status(404).json({ error: 'Project not found.' });
+  const { data: flag } = await adminSb
+    .from('feature_flags')
+    .select('enabled')
+    .eq('key', 'project_creation')
+    .maybeSingle();
+  if (flag && flag.enabled === false) {
+    res.status(403).json({ error: 'Project creation is currently disabled by administrators.' });
     return;
   }
 
-  const projectId = String(row.id);
-  const skills = db
-    .prepare('SELECT s.id, s.name FROM project_skills ps JOIN skills s ON s.id = ps.skill_id WHERE ps.project_id = ?')
-    .all(projectId);
+  const slug = await uniqueProjectSlugSupabase(d.title);
+  const { data: created, error } = await adminSb
+    .from('projects')
+    .insert({
+      slug,
+      owner_id: userId,
+      title: d.title.trim(),
+      summary: d.summary.trim(),
+      description: d.description.trim(),
+      problem_statement: d.problemStatement.trim(),
+      objectives: d.objectives.trim(),
+      category: d.category,
+      difficulty: d.difficulty,
+      tech_stack: d.techStack,
+      expected_team_size: d.expectedTeamSize,
+      required_roles: d.requiredRoles,
+      estimated_duration: d.estimatedDuration.trim(),
+      recruitment_status: d.recruitmentStatus,
+      visibility: d.visibility,
+      github_repo_url: sanitizeUrl(d.githubRepoUrl),
+    })
+    .select('id, slug')
+    .single();
 
-  const members = db
-    .prepare(
-      `SELECT pm.id, pm.user_id, pm.role, pm.is_admin, pm.joined_at,
-              pr.username, pr.display_name, pr.avatar_url, pr.specialisation
-       FROM project_members pm
-       JOIN profiles pr ON pr.user_id = pm.user_id
-       WHERE pm.project_id = ?
-       ORDER BY pm.is_admin DESC, pm.joined_at ASC`,
-    )
-    .all(projectId);
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to create project.' });
+    return;
+  }
 
-  const myMembership = getMembership(projectId, userId) ?? null;
-  const myApplication =
-    db
-      .prepare('SELECT * FROM project_applications WHERE project_id = ? AND applicant_id = ? ORDER BY created_at DESC LIMIT 1')
-      .get(projectId, userId) ?? null;
+  const projectId = String(created.id);
+  if (d.requiredSkillIds.length > 0) {
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const validSkillIds = d.requiredSkillIds.filter((s) => uuidPattern.test(s));
+    if (validSkillIds.length > 0) {
+      await adminSb
+        .from('project_skills')
+        .upsert(validSkillIds.map((skill_id) => ({ project_id: projectId, skill_id })));
+    }
+  }
 
-  res.json({
-    project: {
-      id: projectId,
-      slug: String(row.slug),
-      ownerId: String(row.owner_id),
-      ownerName: String(row.owner_name),
-      ownerUsername: String(row.owner_username),
-      ownerAvatar: row.owner_avatar ?? null,
-      ownerSpecialisation: String(row.owner_specialisation || ''),
-      title: String(row.title),
-      summary: String(row.summary),
-      description: String(row.description),
-      problemStatement: String(row.problem_statement || ''),
-      objectives: String(row.objectives || ''),
-      category: String(row.category),
-      difficulty: String(row.difficulty),
-      techStack: safeJsonArray(row.tech_stack as string),
-      expectedTeamSize: Number(row.expected_team_size),
-      requiredRoles: safeJsonArray(row.required_roles as string),
-      estimatedDuration: String(row.estimated_duration),
-      recruitmentStatus: String(row.recruitment_status),
-      visibility: String(row.visibility),
-      isFeatured: Boolean(row.is_featured),
-      isCompleted: Boolean(row.is_completed),
-      isBookmarked: Boolean(row.is_bookmarked),
-      skills,
-      members,
-      createdAt: String(row.created_at),
-    },
-    myMembership,
-    myApplication,
+  await adminSb.from('project_members').insert({
+    project_id: projectId,
+    user_id: userId,
+    role: 'Project Owner',
+    is_admin: true,
   });
+
+  const { data: conv } = await adminSb
+    .from('conversations')
+    .insert({
+      type: 'project',
+      name: `${d.title.trim()} — Team Chat`,
+      project_id: projectId,
+      created_by: userId,
+    })
+    .select('id')
+    .maybeSingle();
+
+  if (conv?.id) {
+    await adminSb.from('conversation_members').insert({
+      conversation_id: conv.id,
+      user_id: userId,
+      is_admin: true,
+    });
+  }
+
+  res.status(201).json({ id: projectId, slug: created.slug });
+});
+
+// Get Project Details (Active Members)
+router.get('/projects/:slug', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  try {
+    const { data: row, error } = await adminSb
+      .from('projects')
+      .select('*')
+      .eq('slug', req.params.slug)
+      .eq('is_hidden', false)
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+    if (!row) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    const projectId = String(row.id);
+    const [ownerRes, projSkillsRes, skillsRes, membersRes, bookmarkRes, myAppRes] = await Promise.all([
+      adminSb
+        .from('profiles')
+        .select('user_id, display_name, full_name, username, avatar_url, specialisation')
+        .eq('user_id', row.owner_id)
+        .maybeSingle(),
+      adminSb.from('project_skills').select('skill_id').eq('project_id', projectId),
+      adminSb.from('skills').select('id, name'),
+      adminSb
+        .from('project_members')
+        .select('id, user_id, role, is_admin, joined_at')
+        .eq('project_id', projectId)
+        .order('is_admin', { ascending: false })
+        .order('joined_at', { ascending: true }),
+      adminSb
+        .from('project_bookmarks')
+        .select('project_id')
+        .eq('project_id', projectId)
+        .eq('user_id', userId)
+        .maybeSingle(),
+      adminSb
+        .from('project_applications')
+        .select('*')
+        .eq('project_id', projectId)
+        .eq('applicant_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    const memberIds = (membersRes.data || []).map((m) => String(m.user_id));
+    const memberProfilesRes = memberIds.length
+      ? await adminSb
+          .from('profiles')
+          .select('user_id, username, display_name, full_name, avatar_url, specialisation')
+          .in('user_id', memberIds)
+      : { data: [] };
+    const mpMap = new Map((memberProfilesRes.data || []).map((p) => [String(p.user_id), p]));
+    const skillMap = new Map((skillsRes.data || []).map((s) => [String(s.id), String(s.name)]));
+    const skills = (projSkillsRes.data || [])
+      .map((ps) => ({ id: String(ps.skill_id), name: skillMap.get(String(ps.skill_id)) || '' }))
+      .filter((s) => Boolean(s.name));
+
+    const members = (membersRes.data || []).map((m) => {
+      const mp = mpMap.get(String(m.user_id));
+      return {
+        id: m.id,
+        user_id: m.user_id,
+        role: m.role,
+        is_admin: m.is_admin ? 1 : 0,
+        joined_at: m.joined_at,
+        username: mp?.username || 'member',
+        display_name: mp?.display_name || mp?.full_name || 'Member',
+        avatar_url: mp?.avatar_url || null,
+        specialisation: mp?.specialisation || '',
+      };
+    });
+
+    const myMem = (membersRes.data || []).find((m) => String(m.user_id) === userId);
+    const owner = ownerRes.data;
+    res.json({
+      project: {
+        id: projectId,
+        slug: String(row.slug),
+        ownerId: String(row.owner_id),
+        ownerName: String(owner?.display_name || owner?.full_name || 'Member'),
+        ownerUsername: String(owner?.username || 'member'),
+        ownerAvatar: owner?.avatar_url ?? null,
+        ownerSpecialisation: String(owner?.specialisation || ''),
+        title: String(row.title),
+        summary: String(row.summary),
+        description: String(row.description),
+        problemStatement: String(row.problem_statement || ''),
+        objectives: String(row.objectives || ''),
+        category: String(row.category),
+        difficulty: String(row.difficulty),
+        techStack: toStringArray(row.tech_stack),
+        expectedTeamSize: Number(row.expected_team_size),
+        requiredRoles: toStringArray(row.required_roles),
+        estimatedDuration: String(row.estimated_duration),
+        recruitmentStatus: String(row.recruitment_status),
+        visibility: String(row.visibility),
+        isFeatured: Boolean(row.is_featured),
+        isCompleted: Boolean(row.is_completed),
+        isBookmarked: Boolean(bookmarkRes.data),
+        skills,
+        members,
+        createdAt: String(row.created_at),
+      },
+      myMembership: myMem ? { id: String(myMem.id), role: String(myMem.role), is_admin: myMem.is_admin ? 1 : 0 } : null,
+      myApplication: myAppRes.data || null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load project.' });
+  }
 });
 
 // Toggle Project Bookmark
-router.post('/projects/:slug/bookmark', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/projects/:slug/bookmark', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const proj = db.prepare('SELECT id FROM projects WHERE slug = ?').get(req.params.slug) as { id: string } | undefined;
+  const { data: proj } = await adminSb.from('projects').select('id').eq('slug', req.params.slug).maybeSingle();
   if (!proj) {
     res.status(404).json({ error: 'Project not found.' });
     return;
   }
-  const existing = db
-    .prepare('SELECT 1 FROM project_bookmarks WHERE user_id = ? AND project_id = ?')
-    .get(userId, proj.id);
-
+  const { data: existing } = await adminSb
+    .from('project_bookmarks')
+    .select('project_id')
+    .eq('user_id', userId)
+    .eq('project_id', proj.id)
+    .maybeSingle();
   if (existing) {
-    db.prepare('DELETE FROM project_bookmarks WHERE user_id = ? AND project_id = ?').run(userId, proj.id);
+    await adminSb.from('project_bookmarks').delete().eq('user_id', userId).eq('project_id', proj.id);
     res.json({ bookmarked: false });
   } else {
-    db.prepare('INSERT INTO project_bookmarks (user_id, project_id) VALUES (?, ?)').run(userId, proj.id);
+    await adminSb.from('project_bookmarks').insert({ user_id: userId, project_id: proj.id });
     res.json({ bookmarked: true });
   }
 });
@@ -375,13 +650,23 @@ const applySchema = z.object({
   preferredRole: z.string().min(2).max(80),
 });
 
-router.post('/projects/:slug/apply', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/projects/:slug/apply', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const proj = db
-    .prepare('SELECT id, owner_id, title, slug, recruitment_status FROM projects WHERE slug = ? AND is_hidden = 0')
-    .get(req.params.slug) as
-    | { id: string; owner_id: string; title: string; slug: string; recruitment_status: string }
-    | undefined;
+  const parsed = applySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Complete your relevant skills, experience, role, and reason for applying.' });
+    return;
+  }
+
+  const { data: proj } = await adminSb
+    .from('projects')
+    .select('id, owner_id, title, slug, recruitment_status')
+    .eq('slug', req.params.slug)
+    .eq('is_hidden', false)
+    .maybeSingle();
 
   if (!proj) {
     res.status(404).json({ error: 'Project not found.' });
@@ -391,58 +676,64 @@ router.post('/projects/:slug/apply', requireActiveMember, (req: AuthedRequest, r
     res.status(400).json({ error: 'Recruitment is not currently open for this project.' });
     return;
   }
-  if (getMembership(proj.id, userId)) {
+  if (await getSupabaseMembership(String(proj.id), userId)) {
     res.status(400).json({ error: 'You are already a member of this project.' });
     return;
   }
-
-  const existingPending = db
-    .prepare(`SELECT id FROM project_applications WHERE project_id = ? AND applicant_id = ? AND status = 'pending'`)
-    .get(proj.id, userId);
+  const { data: existingPending } = await adminSb
+    .from('project_applications')
+    .select('id')
+    .eq('project_id', proj.id)
+    .eq('applicant_id', userId)
+    .eq('status', 'pending')
+    .maybeSingle();
   if (existingPending) {
     res.status(409).json({ error: 'You already have a pending application for this project.' });
     return;
   }
 
-  const parsed = applySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Complete your relevant skills, experience, role, and reason for applying.' });
+  const { data: inserted, error } = await adminSb
+    .from('project_applications')
+    .insert({
+      project_id: proj.id,
+      applicant_id: userId,
+      relevant_skills: parsed.data.relevantSkills,
+      experience_summary: parsed.data.experienceSummary.trim(),
+      reason: parsed.data.reason.trim(),
+      message: parsed.data.message.trim(),
+      preferred_role: parsed.data.preferredRole.trim(),
+      status: 'pending',
+    })
+    .select('id')
+    .single();
+
+  if (error || !inserted) {
+    res.status(500).json({ error: error?.message || 'Unable to submit application.' });
     return;
   }
 
-  const appId = uid();
-  db.prepare(`
-    INSERT INTO project_applications (id, project_id, applicant_id, relevant_skills, experience_summary, reason, message, preferred_role, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-  `).run(
-    appId,
-    proj.id,
-    userId,
-    JSON.stringify(parsed.data.relevantSkills),
-    parsed.data.experienceSummary.trim(),
-    parsed.data.reason.trim(),
-    parsed.data.message.trim(),
-    parsed.data.preferredRole.trim(),
-  );
-
-  const notifId = createNotification({
-    userId: proj.owner_id,
+  await notifyUser({
+    userId: String(proj.owner_id),
     type: 'application_update',
     title: `New application for ${proj.title}`,
     body: `${req.authUser!.profile?.displayName || 'A developer'} applied for ${parsed.data.preferredRole}.`,
     linkUrl: `/app/projects/${proj.slug}/workspace`,
-    dedupeKey: `proj_app:${appId}`,
+    dedupeKey: `proj_app:${inserted.id}`,
   });
-  if (notifId) broadcastToUser(proj.owner_id, 'notification:new', { id: notifId });
 
-  res.status(201).json({ id: appId, status: 'pending' });
+  res.status(201).json({ id: inserted.id, status: 'pending' });
 });
 
-router.post('/applications/:id/withdraw', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/applications/:id/withdraw', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const app = db.prepare('SELECT * FROM project_applications WHERE id = ?').get(req.params.id) as
-    | { id: string; applicant_id: string; status: string }
-    | undefined;
+  const { data: app } = await adminSb
+    .from('project_applications')
+    .select('id, applicant_id, status')
+    .eq('id', req.params.id)
+    .maybeSingle();
   if (!app || app.applicant_id !== userId) {
     res.status(404).json({ error: 'Application not found.' });
     return;
@@ -451,149 +742,187 @@ router.post('/applications/:id/withdraw', requireActiveMember, (req: AuthedReque
     res.status(400).json({ error: 'Only pending applications can be withdrawn.' });
     return;
   }
-  db.prepare(`UPDATE project_applications SET status = 'withdrawn', updated_at = datetime('now') WHERE id = ?`).run(app.id);
+  await adminSb
+    .from('project_applications')
+    .update({ status: 'withdrawn', updated_at: new Date().toISOString() })
+    .eq('id', app.id);
   res.json({ status: 'withdrawn' });
 });
 
-// PRIVATE PROJECT WORKSPACE (Strictly Authorized Project Members Only)
-function getAuthorizedWorkspaceProject(
-  slug: string,
-  userId: string,
-):
-  | { errorStatus: number; error: string }
-  | { proj: Record<string, unknown>; membership: { id: string; role: string; is_admin: number } } {
-  const proj = db.prepare('SELECT * FROM projects WHERE slug = ? AND is_hidden = 0').get(slug) as
-    | Record<string, unknown>
-    | undefined;
-  if (!proj) return { errorStatus: 404, error: 'Project not found.' };
-  const membership = getMembership(String(proj.id), userId);
-  if (!membership) {
-    return { errorStatus: 403, error: 'Access denied. Only authorized project members may access this workspace.' };
-  }
-  return { proj, membership };
-}
+// PRIVATE PROJECT WORKSPACE
+router.get('/projects/:slug/workspace', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
-router.get('/projects/:slug/workspace', requireActiveMember, (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  const { proj, membership } = authz;
+  const { proj, membership } = sbAuthz;
   const projectId = String(proj.id);
 
-  const members = db
-    .prepare(
-      `SELECT pm.id, pm.user_id, pm.role, pm.is_admin, pm.joined_at,
-              pr.username, pr.display_name, pr.avatar_url, pr.specialisation, pr.experience_level
-       FROM project_members pm
-       JOIN profiles pr ON pr.user_id = pm.user_id
-       WHERE pm.project_id = ?
-       ORDER BY pm.is_admin DESC, pm.joined_at ASC`,
-    )
-    .all(projectId);
+  const [membersRes, appsRes, milestonesRes, tasksRes, updatesRes, reviewsRes, convRes, showcaseRes, profilesRes] =
+    await Promise.all([
+      adminSb
+        .from('project_members')
+        .select('id, user_id, role, is_admin, joined_at')
+        .eq('project_id', projectId)
+        .order('is_admin', { ascending: false })
+        .order('joined_at', { ascending: true }),
+      proj.owner_id === userId || membership.is_admin
+        ? adminSb
+            .from('project_applications')
+            .select('*')
+            .eq('project_id', projectId)
+            .order('created_at', { ascending: false })
+        : Promise.resolve({ data: [] }),
+      adminSb
+        .from('milestones')
+        .select('*')
+        .eq('project_id', projectId)
+        .order('due_date', { ascending: true })
+        .order('created_at', { ascending: true }),
+      adminSb.from('tasks').select('*').eq('project_id', projectId).order('created_at', { ascending: false }),
+      adminSb
+        .from('project_updates')
+        .select('*')
+        .eq('project_id', projectId)
+        .order('created_at', { ascending: false }),
+      adminSb
+        .from('code_reviews')
+        .select('*')
+        .eq('project_id', projectId)
+        .order('created_at', { ascending: false }),
+      adminSb
+        .from('conversations')
+        .select('id')
+        .eq('project_id', projectId)
+        .eq('type', 'project')
+        .maybeSingle(),
+      adminSb
+        .from('showcase_entries')
+        .select('id, slug, status, review_note')
+        .eq('project_id', projectId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      adminSb.from('profiles').select('user_id, username, display_name, full_name, avatar_url, specialisation, experience_level'),
+    ]);
 
-  const applications =
-    proj.owner_id === userId || membership.is_admin
-      ? db
-          .prepare(
-            `SELECT pa.*, pr.username, pr.display_name, pr.avatar_url, pr.specialisation, pr.experience_level
-             FROM project_applications pa
-             JOIN profiles pr ON pr.user_id = pa.applicant_id
-             WHERE pa.project_id = ?
-             ORDER BY CASE pa.status WHEN 'pending' THEN 1 ELSE 2 END, pa.created_at DESC`,
-          )
-          .all(projectId)
-      : [];
+  const pMap = new Map((profilesRes.data || []).map((p) => [String(p.user_id), p]));
+  const nameOf = (uidVal: unknown) => {
+    const p = pMap.get(String(uidVal || ''));
+    return String(p?.display_name || p?.full_name || 'Member');
+  };
 
-  const milestones = db
-    .prepare(
-      `SELECT m.*,
-              (SELECT COUNT(*) FROM tasks t WHERE t.milestone_id = m.id) as total_tasks,
-              (SELECT COUNT(*) FROM tasks t WHERE t.milestone_id = m.id AND t.status = 'Completed') as completed_tasks
-       FROM milestones m
-       WHERE m.project_id = ?
-       ORDER BY m.due_date ASC, m.created_at ASC`,
-    )
-    .all(projectId);
+  const reviewIds = (reviewsRes.data || []).map((r) => String(r.id));
+  const reviewCommentsRes = reviewIds.length
+    ? await adminSb.from('code_review_comments').select('review_id').in('review_id', reviewIds)
+    : { data: [] };
+  const rcCounts = new Map<string, number>();
+  for (const c of reviewCommentsRes.data || []) {
+    const k = String(c.review_id);
+    rcCounts.set(k, (rcCounts.get(k) || 0) + 1);
+  }
 
-  const tasks = db
-    .prepare(
-      `SELECT t.*, pr.display_name as assignee_name, pr.username as assignee_username,
-              cpr.display_name as creator_name, m.title as milestone_title
-       FROM tasks t
-       LEFT JOIN profiles pr ON pr.user_id = t.assigned_to
-       JOIN profiles cpr ON cpr.user_id = t.created_by
-       LEFT JOIN milestones m ON m.id = t.milestone_id
-       WHERE t.project_id = ?
-       ORDER BY CASE t.priority WHEN 'Urgent' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END, t.created_at DESC`,
-    )
-    .all(projectId);
+  const members = (membersRes.data || []).map((m) => {
+    const p = pMap.get(String(m.user_id));
+    return {
+      ...m,
+      is_admin: m.is_admin ? 1 : 0,
+      username: p?.username || 'member',
+      display_name: p?.display_name || p?.full_name || 'Member',
+      avatar_url: p?.avatar_url || null,
+      specialisation: p?.specialisation || '',
+      experience_level: p?.experience_level || '',
+    };
+  });
 
-  const updates = db
-    .prepare(
-      `SELECT pu.*, pr.display_name as author_name, pr.username as author_username
-       FROM project_updates pu
-       JOIN profiles pr ON pr.user_id = pu.author_id
-       WHERE pu.project_id = ?
-       ORDER BY pu.created_at DESC`,
-    )
-    .all(projectId);
+  const applications = [...(appsRes.data || [])]
+    .sort((a, b) => {
+      const ra = a.status === 'pending' ? 1 : 2;
+      const rb = b.status === 'pending' ? 1 : 2;
+      if (ra !== rb) return ra - rb;
+      return String(b.created_at).localeCompare(String(a.created_at));
+    })
+    .map((a) => {
+      const p = pMap.get(String(a.applicant_id));
+      return {
+        ...a,
+        relevant_skills: JSON.stringify(toStringArray(a.relevant_skills)),
+        username: p?.username || 'member',
+        display_name: p?.display_name || p?.full_name || 'Member',
+        avatar_url: p?.avatar_url || null,
+        specialisation: p?.specialisation || '',
+        experience_level: p?.experience_level || '',
+      };
+    });
 
-  const codeReviews = db
-    .prepare(
-      `SELECT cr.*, pr.display_name as author_name, pr.username as author_username,
-              (SELECT COUNT(*) FROM code_review_comments crc WHERE crc.review_id = cr.id) as comment_count
-       FROM code_reviews cr
-       JOIN profiles pr ON pr.user_id = cr.author_id
-       WHERE cr.project_id = ?
-       ORDER BY cr.created_at DESC`,
-    )
-    .all(projectId);
+  const rawTasks = tasksRes.data || [];
+  const milestoneMap = new Map((milestonesRes.data || []).map((m) => [String(m.id), String(m.title)]));
 
-  const conversation = db
-    .prepare(`SELECT id FROM conversations WHERE project_id = ? AND type = 'project'`)
-    .get(projectId) as { id: string } | undefined;
+  const milestones = (milestonesRes.data || []).map((m) => {
+    const mTasks = rawTasks.filter((t) => String(t.milestone_id || '') === String(m.id));
+    return {
+      ...m,
+      total_tasks: mTasks.length,
+      completed_tasks: mTasks.filter((t) => t.status === 'Completed').length,
+    };
+  });
 
-  const showcaseSubmission = db
-    .prepare('SELECT id, slug, status, review_note FROM showcase_entries WHERE project_id = ? ORDER BY created_at DESC LIMIT 1')
-    .get(projectId) ?? null;
+  const priorityRank: Record<string, number> = { Urgent: 1, High: 2, Medium: 3, Low: 4 };
+  const tasks = [...rawTasks]
+    .sort((a, b) => (priorityRank[String(a.priority)] || 4) - (priorityRank[String(b.priority)] || 4))
+    .map((t) => ({
+      ...t,
+      assignee_name: t.assigned_to ? nameOf(t.assigned_to) : null,
+      assignee_username: t.assigned_to ? pMap.get(String(t.assigned_to))?.username || null : null,
+      creator_name: nameOf(t.created_by),
+      milestone_title: t.milestone_id ? milestoneMap.get(String(t.milestone_id)) || null : null,
+    }));
+
+  const updates = (updatesRes.data || []).map((u) => ({
+    ...u,
+    author_name: nameOf(u.author_id),
+    author_username: pMap.get(String(u.author_id))?.username || 'member',
+  }));
+
+  const codeReviews = (reviewsRes.data || []).map((r) => ({
+    ...r,
+    author_name: nameOf(r.author_id),
+    author_username: pMap.get(String(r.author_id))?.username || 'member',
+    comment_count: rcCounts.get(String(r.id)) || 0,
+  }));
 
   res.json({
     project: {
       ...proj,
-      techStack: safeJsonArray(proj.tech_stack as string),
-      requiredRoles: safeJsonArray(proj.required_roles as string),
-      githubPrUrls: safeJsonArray(proj.github_pr_urls as string),
+      techStack: toStringArray(proj.tech_stack),
+      requiredRoles: toStringArray(proj.required_roles),
+      githubPrUrls: toStringArray(proj.github_pr_urls),
       isFeatured: Boolean(proj.is_featured),
       isCompleted: Boolean(proj.is_completed),
     },
-    myMembership: membership,
+    myMembership: { ...membership, is_admin: membership.is_admin ? 1 : 0 },
     members,
     applications,
     milestones,
     tasks,
     updates,
     codeReviews,
-    projectConversationId: conversation?.id ?? null,
-    showcaseSubmission,
+    projectConversationId: convRes.data?.id ?? null,
+    showcaseSubmission: showcaseRes.data ?? null,
   });
 });
 
-// Owner/Admin responds to application -> creates membership + adds to private project chat
-router.post('/projects/:slug/applications/:appId/decide', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin) {
-    res.status(403).json({ error: 'Only project owners or team managers can review applications.' });
-    return;
-  }
+// Decide application
+router.post('/projects/:slug/applications/:appId/decide', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
 
+  const userId = req.authUser!.id;
   const decision = String(req.body?.decision || '');
   const assignedRole = String(req.body?.role || '').trim();
   if (!['accepted', 'declined'].includes(decision)) {
@@ -601,153 +930,182 @@ router.post('/projects/:slug/applications/:appId/decide', requireActiveMember, (
     return;
   }
 
-  const projectId = String(authz.proj.id);
-  const app = db
-    .prepare('SELECT * FROM project_applications WHERE id = ? AND project_id = ?')
-    .get(req.params.appId, projectId) as
-    | { id: string; applicant_id: string; preferred_role: string; status: string }
-    | undefined;
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin) {
+    res.status(403).json({ error: 'Only project owners or team managers can review applications.' });
+    return;
+  }
+
+  const projectId = String(sbAuthz.proj.id);
+  const { data: app } = await adminSb
+    .from('project_applications')
+    .select('id, applicant_id, preferred_role, status')
+    .eq('id', req.params.appId)
+    .eq('project_id', projectId)
+    .maybeSingle();
 
   if (!app || app.status !== 'pending') {
     res.status(404).json({ error: 'Pending application not found.' });
     return;
   }
 
-  db.prepare(`UPDATE project_applications SET status = ?, reviewed_by = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    decision,
-    userId,
-    app.id,
-  );
+  await adminSb
+    .from('project_applications')
+    .update({ status: decision, reviewed_by: userId, updated_at: new Date().toISOString() })
+    .eq('id', app.id);
 
   if (decision === 'accepted') {
-    const role = assignedRole || app.preferred_role || 'Member';
-    db.prepare(`
-      INSERT OR IGNORE INTO project_members (id, project_id, user_id, role, is_admin)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(uid(), projectId, app.applicant_id, role, role === 'Project Manager' ? 1 : 0);
+    const role = assignedRole || String(app.preferred_role || 'Member');
+    await adminSb.from('project_members').upsert(
+      {
+        project_id: projectId,
+        user_id: app.applicant_id,
+        role,
+        is_admin: role === 'Project Manager',
+      },
+      { onConflict: 'project_id,user_id', ignoreDuplicates: true },
+    );
 
-    // Grant access to dedicated project chat
-    const conv = db.prepare(`SELECT id FROM conversations WHERE project_id = ? AND type = 'project'`).get(projectId) as
-      | { id: string }
-      | undefined;
-    if (conv) {
-      db.prepare(`INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, is_admin) VALUES (?, ?, 0)`).run(
-        conv.id,
-        app.applicant_id,
+    const { data: conv } = await adminSb
+      .from('conversations')
+      .select('id')
+      .eq('project_id', projectId)
+      .eq('type', 'project')
+      .maybeSingle();
+    if (conv?.id) {
+      await adminSb.from('conversation_members').upsert(
+        { conversation_id: conv.id, user_id: app.applicant_id, is_admin: false },
+        { onConflict: 'conversation_id,user_id', ignoreDuplicates: true },
       );
     }
 
-    const notifId = createNotification({
-      userId: app.applicant_id,
+    await notifyUser({
+      userId: String(app.applicant_id),
       type: 'team_membership',
-      title: `Welcome to ${authz.proj.title}`,
+      title: `Welcome to ${sbAuthz.proj.title}`,
       body: `Your application was accepted as ${role}. You now have access to the project workspace.`,
-      linkUrl: `/app/projects/${authz.proj.slug}/workspace`,
+      linkUrl: `/app/projects/${sbAuthz.proj.slug}/workspace`,
       dedupeKey: `team_join:${projectId}:${app.applicant_id}`,
     });
-    if (notifId) broadcastToUser(app.applicant_id, 'notification:new', { id: notifId });
   } else {
-    const notifId = createNotification({
-      userId: app.applicant_id,
+    await notifyUser({
+      userId: String(app.applicant_id),
       type: 'application_update',
-      title: `Application update for ${authz.proj.title}`,
+      title: `Application update for ${sbAuthz.proj.title}`,
       body: 'Your collaboration application was not accepted at this time.',
-      linkUrl: `/app/projects/${authz.proj.slug}`,
+      linkUrl: `/app/projects/${sbAuthz.proj.slug}`,
       dedupeKey: `app_declined:${app.id}`,
     });
-    if (notifId) broadcastToUser(app.applicant_id, 'notification:new', { id: notifId });
   }
 
   res.json({ status: decision });
 });
 
-// Update member role or remove member (revokes project chat access!)
-router.patch('/projects/:slug/members/:memberId', requireActiveMember, (req: AuthedRequest, res) => {
+// Update member role
+router.patch('/projects/:slug/members/:memberId', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin) {
-    res.status(403).json({ error: 'Only project owners or managers can update team roles.' });
-    return;
-  }
   const role = String(req.body?.role || '').trim();
   if (!role) {
     res.status(400).json({ error: 'Role name is required.' });
     return;
   }
-  const isAdmin = role === 'Project Manager' || role === 'Project Owner' ? 1 : 0;
-  db.prepare('UPDATE project_members SET role = ?, is_admin = ? WHERE id = ? AND project_id = ?').run(
-    role,
-    isAdmin,
-    req.params.memberId,
-    String(authz.proj.id),
-  );
+  const isAdmin = role === 'Project Manager' || role === 'Project Owner';
+
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin) {
+    res.status(403).json({ error: 'Only project owners or managers can update team roles.' });
+    return;
+  }
+  await adminSb
+    .from('project_members')
+    .update({ role, is_admin: isAdmin })
+    .eq('id', req.params.memberId)
+    .eq('project_id', String(sbAuthz.proj.id));
   res.json({ ok: true });
 });
 
-router.delete('/projects/:slug/members/:memberId', requireActiveMember, (req: AuthedRequest, res) => {
+// Remove member (revokes private project chat access)
+router.delete('/projects/:slug/members/:memberId', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  const projectId = String(authz.proj.id);
-  const target = db
-    .prepare('SELECT user_id FROM project_members WHERE id = ? AND project_id = ?')
-    .get(req.params.memberId, projectId) as { user_id: string } | undefined;
-
+  const projectId = String(sbAuthz.proj.id);
+  const { data: target } = await adminSb
+    .from('project_members')
+    .select('user_id')
+    .eq('id', req.params.memberId)
+    .eq('project_id', projectId)
+    .maybeSingle();
   if (!target) {
     res.status(404).json({ error: 'Team member not found.' });
     return;
   }
-  if (target.user_id === authz.proj.owner_id) {
+  if (target.user_id === sbAuthz.proj.owner_id) {
     res.status(400).json({ error: 'Project owner cannot be removed.' });
     return;
   }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin && target.user_id !== userId) {
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin && target.user_id !== userId) {
     res.status(403).json({ error: 'Not authorized to remove this member.' });
     return;
   }
-
-  db.prepare('DELETE FROM project_members WHERE id = ?').run(req.params.memberId);
-
-  // Immediately revoke private project chat access
-  const conv = db.prepare(`SELECT id FROM conversations WHERE project_id = ? AND type = 'project'`).get(projectId) as
-    | { id: string }
-    | undefined;
-  if (conv) {
-    db.prepare('DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?').run(conv.id, target.user_id);
+  await adminSb.from('project_members').delete().eq('id', req.params.memberId);
+  const { data: conv } = await adminSb
+    .from('conversations')
+    .select('id')
+    .eq('project_id', projectId)
+    .eq('type', 'project')
+    .maybeSingle();
+  if (conv?.id) {
+    await adminSb
+      .from('conversation_members')
+      .delete()
+      .eq('conversation_id', conv.id)
+      .eq('user_id', target.user_id);
   }
-
   res.json({ ok: true });
 });
 
-// Invite Developer to Project (Owner/Manager)
-router.post('/projects/:slug/invite', requireActiveMember, (req: AuthedRequest, res) => {
+// Invite Developer to Project
+router.post('/projects/:slug/invite', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
   const targetUserId = String(req.body?.userId || '');
   if (!targetUserId) {
     res.status(400).json({ error: 'Target developer is required.' });
     return;
   }
-  const notifId = createNotification({
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  await notifyUser({
     userId: targetUserId,
     type: 'application_update',
-    title: `Project invitation: ${authz.proj.title}`,
-    body: `${req.authUser!.profile?.displayName || 'A project lead'} invited you to collaborate on ${authz.proj.title}.`,
-    linkUrl: `/app/projects/${authz.proj.slug}`,
-    dedupeKey: `proj_invite:${authz.proj.id}:${targetUserId}`,
+    title: `Project invitation: ${sbAuthz.proj.title}`,
+    body: `${req.authUser!.profile?.displayName || 'A project lead'} invited you to collaborate on ${sbAuthz.proj.title}.`,
+    linkUrl: `/app/projects/${sbAuthz.proj.slug}`,
+    dedupeKey: `proj_invite:${sbAuthz.proj.id}:${targetUserId}`,
   });
-  if (notifId) broadcastToUser(targetUserId, 'notification:new', { id: notifId });
   res.json({ ok: true });
 });
 
@@ -762,67 +1120,75 @@ const taskSchema = z.object({
   milestoneId: z.string().nullable().optional(),
 });
 
-router.post('/projects/:slug/tasks', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/projects/:slug/tasks', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
   const parsed = taskSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Valid task title and fields are required.' });
     return;
   }
   const d = parsed.data;
-  const taskId = uid();
-  db.prepare(`
-    INSERT INTO tasks (id, project_id, milestone_id, title, description, assigned_to, priority, status, due_date, created_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    taskId,
-    String(authz.proj.id),
-    d.milestoneId || null,
-    d.title.trim(),
-    d.description.trim(),
-    d.assignedTo || null,
-    d.priority,
-    d.status,
-    d.dueDate,
-    userId,
-  );
-
-  if (d.assignedTo && d.assignedTo !== userId) {
-    const notifId = createNotification({
-      userId: d.assignedTo,
-      type: 'task_assignment',
-      title: `Task assigned in ${authz.proj.title}`,
-      body: d.title.trim(),
-      linkUrl: `/app/projects/${authz.proj.slug}/workspace`,
-      dedupeKey: `task_assign:${taskId}:${d.assignedTo}`,
-    });
-    if (notifId) broadcastToUser(d.assignedTo, 'notification:new', { id: notifId });
-  }
-
-  res.status(201).json({ id: taskId });
-});
-
-router.patch('/projects/:slug/tasks/:taskId', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  const projectId = String(authz.proj.id);
-  const existing = db.prepare('SELECT * FROM tasks WHERE id = ? AND project_id = ?').get(req.params.taskId, projectId) as
-    | Record<string, unknown>
-    | undefined;
+  const { data: created, error } = await adminSb
+    .from('tasks')
+    .insert({
+      project_id: String(sbAuthz.proj.id),
+      milestone_id: d.milestoneId || null,
+      title: d.title.trim(),
+      description: d.description.trim(),
+      assigned_to: d.assignedTo || null,
+      priority: d.priority,
+      status: d.status,
+      due_date: d.dueDate,
+      created_by: userId,
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to create task.' });
+    return;
+  }
+  if (d.assignedTo && d.assignedTo !== userId) {
+    await notifyUser({
+      userId: d.assignedTo,
+      type: 'task_assignment',
+      title: `Task assigned in ${sbAuthz.proj.title}`,
+      body: d.title.trim(),
+      linkUrl: `/app/projects/${sbAuthz.proj.slug}/workspace`,
+      dedupeKey: `task_assign:${created.id}:${d.assignedTo}`,
+    });
+  }
+  res.status(201).json({ id: created.id });
+});
+
+router.patch('/projects/:slug/tasks/:taskId', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  const projectId = String(sbAuthz.proj.id);
+  const { data: existing } = await adminSb
+    .from('tasks')
+    .select('*')
+    .eq('id', req.params.taskId)
+    .eq('project_id', projectId)
+    .maybeSingle();
   if (!existing) {
     res.status(404).json({ error: 'Task not found.' });
     return;
   }
-
   const nextStatus = req.body.status ?? existing.status;
   const nextPriority = req.body.priority ?? existing.priority;
   const nextAssignedTo = req.body.assignedTo !== undefined ? req.body.assignedTo : existing.assigned_to;
@@ -831,48 +1197,57 @@ router.patch('/projects/:slug/tasks/:taskId', requireActiveMember, (req: AuthedR
   const nextDue = req.body.dueDate !== undefined ? String(req.body.dueDate) : String(existing.due_date);
   const nextMilestone = req.body.milestoneId !== undefined ? req.body.milestoneId : existing.milestone_id;
 
-  db.prepare(`
-    UPDATE tasks
-    SET title = ?, description = ?, assigned_to = ?, priority = ?, status = ?, due_date = ?, milestone_id = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(nextTitle, nextDesc, nextAssignedTo || null, nextPriority, nextStatus, nextDue, nextMilestone || null, req.params.taskId);
+  const { error } = await adminSb
+    .from('tasks')
+    .update({
+      title: nextTitle,
+      description: nextDesc,
+      assigned_to: nextAssignedTo || null,
+      priority: nextPriority,
+      status: nextStatus,
+      due_date: nextDue,
+      milestone_id: nextMilestone || null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', req.params.taskId);
 
-  if (nextAssignedTo && nextAssignedTo !== existing.assigned_to && nextAssignedTo !== userId) {
-    const notifId = createNotification({
-      userId: String(nextAssignedTo),
-      type: 'task_assignment',
-      title: `Task assigned in ${authz.proj.title}`,
-      body: nextTitle,
-      linkUrl: `/app/projects/${authz.proj.slug}/workspace`,
-    });
-    if (notifId) broadcastToUser(String(nextAssignedTo), 'notification:new', { id: notifId });
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
   }
 
+  if (nextAssignedTo && nextAssignedTo !== existing.assigned_to && nextAssignedTo !== userId) {
+    await notifyUser({
+      userId: String(nextAssignedTo),
+      type: 'task_assignment',
+      title: `Task assigned in ${sbAuthz.proj.title}`,
+      body: nextTitle,
+      linkUrl: `/app/projects/${sbAuthz.proj.slug}/workspace`,
+    });
+  }
   res.json({ ok: true });
 });
 
-router.delete('/projects/:slug/tasks/:taskId', requireActiveMember, (req: AuthedRequest, res) => {
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, req.authUser!.id);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+router.delete('/projects/:slug/tasks/:taskId', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  db.prepare('DELETE FROM tasks WHERE id = ? AND project_id = ?').run(req.params.taskId, String(authz.proj.id));
+  await adminSb.from('tasks').delete().eq('id', req.params.taskId).eq('project_id', String(sbAuthz.proj.id));
   res.json({ ok: true });
 });
 
 // Milestones
-router.post('/projects/:slug/milestones', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/projects/:slug/milestones', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin) {
-    res.status(403).json({ error: 'Only project owners or managers can create milestones.' });
-    return;
-  }
   const schema = z.object({
     title: z.string().min(2).max(140),
     description: z.string().max(1000).optional().default(''),
@@ -884,49 +1259,62 @@ router.post('/projects/:slug/milestones', requireActiveMember, (req: AuthedReque
     res.status(400).json({ error: 'Valid milestone title is required.' });
     return;
   }
-  const id = uid();
-  db.prepare(`
-    INSERT INTO milestones (id, project_id, title, description, start_date, due_date, created_by)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    String(authz.proj.id),
-    parsed.data.title.trim(),
-    parsed.data.description.trim(),
-    parsed.data.startDate,
-    parsed.data.dueDate,
-    userId,
-  );
-  res.status(201).json({ id });
-});
-
-router.patch('/projects/:slug/milestones/:id', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin) {
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin) {
+    res.status(403).json({ error: 'Only project owners or managers can create milestones.' });
+    return;
+  }
+  const { data: created, error } = await adminSb
+    .from('milestones')
+    .insert({
+      project_id: String(sbAuthz.proj.id),
+      title: parsed.data.title.trim(),
+      description: parsed.data.description.trim(),
+      start_date: parsed.data.startDate,
+      due_date: parsed.data.dueDate,
+      created_by: userId,
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to create milestone.' });
+    return;
+  }
+  res.status(201).json({ id: created.id });
+});
+
+router.patch('/projects/:slug/milestones/:id', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin) {
     res.status(403).json({ error: 'Only project owners or managers can update milestones.' });
     return;
   }
-  db.prepare(`UPDATE milestones SET is_completed = ?, updated_at = datetime('now') WHERE id = ? AND project_id = ?`).run(
-    req.body.isCompleted ? 1 : 0,
-    req.params.id,
-    String(authz.proj.id),
-  );
+  await adminSb
+    .from('milestones')
+    .update({ is_completed: Boolean(req.body.isCompleted), updated_at: new Date().toISOString() })
+    .eq('id', req.params.id)
+    .eq('project_id', String(sbAuthz.proj.id));
   res.json({ ok: true });
 });
 
 // Progress Updates
-router.post('/projects/:slug/updates', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/projects/:slug/updates', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
   const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
-    return;
-  }
   const schema = z.object({
     title: z.string().min(2).max(140),
     body: z.string().min(5).max(3000),
@@ -936,58 +1324,79 @@ router.post('/projects/:slug/updates', requireActiveMember, (req: AuthedRequest,
     res.status(400).json({ error: 'Provide update title and body.' });
     return;
   }
-  const id = uid();
-  db.prepare(`INSERT INTO project_updates (id, project_id, author_id, title, body) VALUES (?, ?, ?, ?, ?)`).run(
-    id,
-    String(authz.proj.id),
-    userId,
-    parsed.data.title.trim(),
-    parsed.data.body.trim(),
-  );
-  res.status(201).json({ id });
-});
-
-// Project Settings & Repository Links (Owner/Manager)
-router.patch('/projects/:slug/settings', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const authz = getAuthorizedWorkspaceProject(req.params.slug, userId);
-  if ('error' in authz) {
-    res.status(authz.errorStatus).json({ error: authz.error });
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
     return;
   }
-  if (authz.proj.owner_id !== userId && !authz.membership.is_admin) {
+  const { data: created, error } = await adminSb
+    .from('project_updates')
+    .insert({
+      project_id: String(sbAuthz.proj.id),
+      author_id: userId,
+      title: parsed.data.title.trim(),
+      body: parsed.data.body.trim(),
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to post update.' });
+    return;
+  }
+  res.status(201).json({ id: created.id });
+});
+
+// Project Settings & Repository Links
+router.patch('/projects/:slug/settings', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  const sbAuthz = await getAuthorizedWorkspaceProjectSupabase(req.params.slug, userId);
+  if ('error' in sbAuthz) {
+    res.status(sbAuthz.errorStatus).json({ error: sbAuthz.error });
+    return;
+  }
+  if (sbAuthz.proj.owner_id !== userId && !sbAuthz.membership.is_admin) {
     res.status(403).json({ error: 'Only project owners or managers can modify project settings.' });
     return;
   }
-  const p = authz.proj;
+  const p = sbAuthz.proj;
   const prUrls = Array.isArray(req.body.githubPrUrls)
     ? req.body.githubPrUrls.map((u: unknown) => sanitizeUrl(String(u))).filter(Boolean)
-    : safeJsonArray(p.github_pr_urls as string);
+    : toStringArray(p.github_pr_urls);
 
-  db.prepare(`
-    UPDATE projects
-    SET title = ?, summary = ?, recruitment_status = ?, visibility = ?, is_completed = ?,
-        expected_team_size = ?, github_repo_url = ?, github_pr_urls = ?, live_deployment_url = ?, docs_url = ?,
-        updated_at = datetime('now')
-    WHERE id = ?
-  `).run(
-    req.body.title ? String(req.body.title).trim() : String(p.title),
-    req.body.summary ? String(req.body.summary).trim() : String(p.summary),
-    ['open', 'paused', 'closed', 'archived'].includes(req.body.recruitmentStatus)
-      ? req.body.recruitmentStatus
-      : String(p.recruitment_status),
-    ['members_only', 'public_summary'].includes(req.body.visibility) ? req.body.visibility : String(p.visibility),
-    req.body.isCompleted !== undefined ? (req.body.isCompleted ? 1 : 0) : Number(p.is_completed),
-    req.body.expectedTeamSize ? Number(req.body.expectedTeamSize) : Number(p.expected_team_size),
-    req.body.githubRepoUrl !== undefined ? sanitizeUrl(String(req.body.githubRepoUrl)) : String(p.github_repo_url),
-    JSON.stringify(prUrls),
-    req.body.liveDeploymentUrl !== undefined
-      ? sanitizeUrl(String(req.body.liveDeploymentUrl))
-      : String(p.live_deployment_url),
-    req.body.docsUrl !== undefined ? sanitizeUrl(String(req.body.docsUrl)) : String(p.docs_url),
-    String(p.id),
-  );
+  const { error } = await adminSb
+    .from('projects')
+    .update({
+      title: req.body.title ? String(req.body.title).trim() : String(p.title),
+      summary: req.body.summary ? String(req.body.summary).trim() : String(p.summary),
+      recruitment_status: ['open', 'paused', 'closed', 'archived'].includes(req.body.recruitmentStatus)
+        ? req.body.recruitmentStatus
+        : String(p.recruitment_status),
+      visibility: ['members_only', 'public_summary'].includes(req.body.visibility)
+        ? req.body.visibility
+        : String(p.visibility),
+      is_completed: req.body.isCompleted !== undefined ? Boolean(req.body.isCompleted) : Boolean(p.is_completed),
+      expected_team_size: req.body.expectedTeamSize ? Number(req.body.expectedTeamSize) : Number(p.expected_team_size),
+      github_repo_url:
+        req.body.githubRepoUrl !== undefined
+          ? sanitizeUrl(String(req.body.githubRepoUrl))
+          : String(p.github_repo_url || ''),
+      github_pr_urls: prUrls,
+      live_deployment_url:
+        req.body.liveDeploymentUrl !== undefined
+          ? sanitizeUrl(String(req.body.liveDeploymentUrl))
+          : String(p.live_deployment_url || ''),
+      docs_url: req.body.docsUrl !== undefined ? sanitizeUrl(String(req.body.docsUrl)) : String(p.docs_url || ''),
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', String(p.id));
 
+  if (error) {
+    res.status(500).json({ error: error.message });
+    return;
+  }
   res.json({ ok: true });
 });
 

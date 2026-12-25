@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { AuthenticatedUser } from '../shared/types';
-import { apiFetch } from './api';
+import { apiFetch, getSupabaseAccessToken } from './api';
 
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { loadOrCreateSupabaseUser } from '../lib/supabaseProfile';
@@ -153,6 +153,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef.current = ws;
 
+      ws.onopen = () => {
+        void getSupabaseAccessToken().then((token) => {
+          if (token && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'auth', token }));
+          }
+        });
+      };
+
       ws.onmessage = (ev) => {
         try {
           const parsed = JSON.parse(String(ev.data)) as {
@@ -180,11 +188,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     connect();
 
+    // Multi-instance Supabase Realtime sync for RLS-protected notifications
+    let notifChannel: ReturnType<NonNullable<typeof supabase>['channel']> | null = null;
+    if (isSupabaseConfigured && supabase) {
+      notifChannel = supabase
+        .channel(`notifications:${user.id}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'notifications',
+            filter: `user_id=eq.${user.id}`,
+          },
+          (payload) => {
+            setUnreadNotifications((c) => c + 1);
+            for (const fn of listenersRef.current) {
+              fn({ event: 'notification:new', data: payload.new });
+            }
+          },
+        )
+        .subscribe();
+    }
+
     return () => {
       closed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
       wsRef.current = null;
+      if (notifChannel && supabase) {
+        void supabase.removeChannel(notifChannel);
+      }
     };
   }, [user]);
 

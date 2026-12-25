@@ -1,9 +1,8 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
-import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
-import './src/server/db.ts';
 import { attachAuth, verifyCsrf } from './src/server/auth.ts';
 import { setupWebSocketServer } from './src/server/realtime.ts';
 import authRoutes from './src/server/routes/authRoutes.ts';
@@ -15,8 +14,6 @@ import communityRoutes from './src/server/routes/communityRoutes.ts';
 import adminRoutes from './src/server/routes/adminRoutes.ts';
 import assistantRoutes from './src/server/routes/assistantRoutes.ts';
 import githubRoutes, { handleGitHubWebhook } from './src/server/routes/githubRoutes.ts';
-
-dotenv.config();
 
 async function startServer() {
   const app = express();

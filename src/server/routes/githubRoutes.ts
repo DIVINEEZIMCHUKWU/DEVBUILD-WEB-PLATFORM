@@ -1,9 +1,16 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { createNotification, db, recordAuditLog, uid } from '../db.ts';
+import { requireSupabaseAdmin, uid } from '../helpers.ts';
 import { parseCookies, requireActiveMember, type AuthedRequest } from '../auth.ts';
 import { broadcastToUser } from '../realtime.ts';
+import {
+  createSupabaseNotification,
+  createSupabaseServerAdminClient,
+  writeSupabaseAuditLog,
+} from '../supabase.ts';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const router = Router();
 
@@ -191,14 +198,22 @@ interface StoredGitHubConnection {
   updated_at: string;
 }
 
-function getUserGitHubConnection(userId: string): StoredGitHubConnection | undefined {
-  return db
-    .prepare('SELECT * FROM github_connections WHERE user_id = ?')
-    .get(userId) as StoredGitHubConnection | undefined;
+async function getUserGitHubConnection(userId: string): Promise<StoredGitHubConnection | undefined> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb || !UUID_RE.test(userId)) return undefined;
+  const { data, error } = await adminSb
+    .from('github_connections')
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) return undefined;
+  return (data as StoredGitHubConnection | null) || undefined;
 }
 
-function getDecryptedTokenForUser(userId: string): { connection: StoredGitHubConnection; token: string } | null {
-  const conn = getUserGitHubConnection(userId);
+async function getDecryptedTokenForUser(
+  userId: string,
+): Promise<{ connection: StoredGitHubConnection; token: string } | null> {
+  const conn = await getUserGitHubConnection(userId);
   if (!conn) return null;
   const token = decryptToken(conn.token_ciphertext, conn.token_iv, conn.token_tag);
   if (!token) return null;
@@ -301,17 +316,39 @@ function parseRepoInput(raw: string): { owner: string; repo: string } | null {
   return { owner, repo };
 }
 
-function getProjectAndMembership(slug: string, userId: string) {
-  const project = db
-    .prepare('SELECT id, slug, title, owner_id, visibility FROM projects WHERE slug = ?')
-    .get(slug) as { id: string; slug: string; title: string; owner_id: string; visibility: string } | undefined;
-  if (!project) return { project: null, membership: null };
-
-  const membership = db
-    .prepare('SELECT id, role, is_admin FROM project_members WHERE project_id = ? AND user_id = ?')
-    .get(project.id, userId) as { id: string; role: string; is_admin: number } | undefined;
-
-  return { project, membership: membership || null };
+async function getProjectAndMembership(slug: string, userId: string) {
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) return { project: null, membership: null };
+  const { data: project, error } = await adminSb
+    .from('projects')
+    .select('id, slug, title, owner_id, visibility')
+    .eq('slug', slug)
+    .maybeSingle();
+  if (error || !project) return { project: null, membership: null };
+  const { data: mem } = UUID_RE.test(userId)
+    ? await adminSb
+        .from('project_members')
+        .select('id, role, is_admin')
+        .eq('project_id', project.id)
+        .eq('user_id', userId)
+        .maybeSingle()
+    : { data: null };
+  return {
+    project: {
+      id: String(project.id),
+      slug: String(project.slug),
+      title: String(project.title),
+      owner_id: String(project.owner_id),
+      visibility: String(project.visibility || 'members_only'),
+    },
+    membership: mem
+      ? {
+          id: String(mem.id),
+          role: String(mem.role),
+          is_admin: mem.is_admin ? 1 : 0,
+        }
+      : null,
+  };
 }
 
 function isProjectOwnerOrAdmin(
@@ -327,7 +364,7 @@ function isProjectOwnerOrAdmin(
 }
 
 // ==================== STATUS & OAUTH ====================
-router.get('/github/status', (req: AuthedRequest, res) => {
+router.get('/github/status', async (req: AuthedRequest, res) => {
   const cfg = getGithubOAuthConfig();
   const userId = req.authUser?.id;
   let connected = false;
@@ -341,7 +378,7 @@ router.get('/github/status', (req: AuthedRequest, res) => {
   } | null = null;
 
   if (userId) {
-    const conn = getUserGitHubConnection(userId);
+    const conn = await getUserGitHubConnection(userId);
     if (conn) {
       connected = true;
       tokenValid = Boolean(decryptToken(conn.token_ciphertext, conn.token_iv, conn.token_tag));
@@ -440,10 +477,17 @@ async function handleGithubCallback(req: Request, res: Response) {
     return;
   }
 
-  const stateUser = db.prepare('SELECT account_state FROM users WHERE id = ?').get(stored.userId) as
-    | { account_state: string }
-    | undefined;
-  if (!stateUser || stateUser.account_state !== 'active') {
+  const adminSb = createSupabaseServerAdminClient();
+  let stateAccountState: string | undefined;
+  if (adminSb && UUID_RE.test(stored.userId)) {
+    const { data: sbProfile } = await adminSb
+      .from('profiles')
+      .select('account_state')
+      .eq('user_id', stored.userId)
+      .maybeSingle();
+    if (sbProfile) stateAccountState = String(sbProfile.account_state || 'active');
+  }
+  if (!stateAccountState || stateAccountState !== 'active') {
     res.status(403).type('html').send(renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'This DEVBUILD account is not active.'));
     return;
   }
@@ -495,9 +539,21 @@ async function handleGithubCallback(req: Request, res: Response) {
       html_url?: string;
     };
 
-    const existingOwner = db
-      .prepare('SELECT user_id FROM github_connections WHERE github_user_id = ? AND user_id != ?')
-      .get(ghUser.id, stored.userId) as { user_id: string } | undefined;
+    if (!adminSb) {
+      res.status(503).type('html').send(
+        renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'Database service (Supabase) is not configured on the server.'),
+      );
+      return;
+    }
+
+    let existingOwner: { user_id: string } | undefined;
+    const { data: ownerData } = await adminSb
+      .from('github_connections')
+      .select('user_id')
+      .eq('github_user_id', ghUser.id)
+      .neq('user_id', stored.userId)
+      .maybeSingle();
+    if (ownerData) existingOwner = { user_id: String(ownerData.user_id) };
 
     if (existingOwner) {
       res.status(409).type('html').send(
@@ -510,43 +566,42 @@ async function handleGithubCallback(req: Request, res: Response) {
     }
 
     const encrypted = encryptToken(tokenJson.access_token);
-    db.prepare(`
-      INSERT INTO github_connections (
-        user_id, github_user_id, github_username, avatar_url, profile_url,
-        token_ciphertext, token_iv, token_tag, scopes, connected_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-      ON CONFLICT(user_id) DO UPDATE SET
-        github_user_id = excluded.github_user_id,
-        github_username = excluded.github_username,
-        avatar_url = excluded.avatar_url,
-        profile_url = excluded.profile_url,
-        token_ciphertext = excluded.token_ciphertext,
-        token_iv = excluded.token_iv,
-        token_tag = excluded.token_tag,
-        scopes = excluded.scopes,
-        updated_at = datetime('now')
-    `).run(
-      stored.userId,
-      ghUser.id,
-      ghUser.login,
-      ghUser.avatar_url || '',
-      ghUser.html_url || `https://github.com/${ghUser.login}`,
-      encrypted.ciphertext,
-      encrypted.iv,
-      encrypted.tag,
-      tokenJson.scope || GITHUB_SCOPES,
-    );
+    const nowIso = new Date().toISOString();
+    const ghProfileUrl = ghUser.html_url || `https://github.com/${ghUser.login}`;
 
-    db.prepare(`UPDATE profiles SET github_url = ?, updated_at = datetime('now') WHERE user_id = ?`).run(
-      ghUser.html_url || `https://github.com/${ghUser.login}`,
-      stored.userId,
-    );
+    if (adminSb) {
+      const { error: upsertErr } = await adminSb.from('github_connections').upsert(
+        {
+          user_id: stored.userId,
+          github_user_id: ghUser.id,
+          github_username: ghUser.login,
+          avatar_url: ghUser.avatar_url || '',
+          profile_url: ghProfileUrl,
+          token_ciphertext: encrypted.ciphertext,
+          token_iv: encrypted.iv,
+          token_tag: encrypted.tag,
+          scopes: tokenJson.scope || GITHUB_SCOPES,
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' },
+      );
+      if (upsertErr) throw new Error(upsertErr.message);
 
-    recordAuditLog(stored.userId, 'GITHUB_CONNECTED', 'user', stored.userId, {
-      githubUsername: ghUser.login,
-      githubUserId: ghUser.id,
-    });
+      await adminSb
+        .from('profiles')
+        .update({ github_url: ghProfileUrl, updated_at: nowIso })
+        .eq('user_id', stored.userId);
+
+      await writeSupabaseAuditLog(stored.userId, 'GITHUB_CONNECTED', 'user', stored.userId, {
+        githubUsername: ghUser.login,
+        githubUserId: ghUser.id,
+      });
+    } else {
+      res.status(503).type('html').send(
+        renderPopupResultHtml('GITHUB_OAUTH_ERROR', 'Database service (Supabase) is not configured on the server.'),
+      );
+      return;
+    }
 
     res.type('html').send(renderPopupResultHtml('GITHUB_OAUTH_SUCCESS', `Connected as @${ghUser.login}.`));
   } catch (err) {
@@ -560,16 +615,18 @@ async function handleGithubCallback(req: Request, res: Response) {
 router.get('/github/callback', handleGithubCallback);
 router.get('/github/callback/', handleGithubCallback);
 
-router.delete('/github/disconnect', requireActiveMember, (req: AuthedRequest, res) => {
+router.delete('/github/disconnect', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
   const userId = req.authUser!.id;
-  db.prepare('DELETE FROM github_connections WHERE user_id = ?').run(userId);
-  recordAuditLog(userId, 'GITHUB_DISCONNECTED', 'user', userId, {});
+  await adminSb.from('github_connections').delete().eq('user_id', userId);
+  await writeSupabaseAuditLog(userId, 'GITHUB_DISCONNECTED', 'user', userId, {});
   res.json({ disconnected: true });
 });
 
 // ==================== USER REPOSITORIES ====================
 router.get('/github/my-repos', requireActiveMember, async (req: AuthedRequest, res) => {
-  const creds = getDecryptedTokenForUser(req.authUser!.id);
+  const creds = await getDecryptedTokenForUser(req.authUser!.id);
   if (!creds) {
     res.status(400).json({ code: 'GITHUB_NOT_CONNECTED', error: 'Connect your GitHub account in Settings first.' });
     return;
@@ -631,7 +688,7 @@ async function tryRegisterWebhook(
   return { webhookId: null, status: res.status === 403 || res.status === 404 ? 'permission_denied' : 'failed' };
 }
 
-function saveProjectRepoRecord(params: {
+async function saveProjectRepoRecord(params: {
   projectId: string;
   userId: string;
   githubRepoId: number;
@@ -644,41 +701,44 @@ function saveProjectRepoRecord(params: {
   isPrivate: boolean;
   webhookId: number | null;
   webhookStatus: string;
-}) {
-  const id = uid();
-  db.prepare(`
-    INSERT INTO project_repositories (
-      id, project_id, github_repo_id, owner_login, repo_name, full_name, repo_url,
-      ownership_type, default_branch, is_private, webhook_id, webhook_status,
-      last_synced_at, last_sync_error, connected_by, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), '', ?, datetime('now'), datetime('now'))
-  `).run(
-    id,
-    params.projectId,
-    params.githubRepoId,
-    params.ownerLogin,
-    params.repoName,
-    params.fullName,
-    params.repoUrl,
-    params.ownershipType,
-    params.defaultBranch,
-    params.isPrivate ? 1 : 0,
-    params.webhookId,
-    params.webhookStatus,
-    params.userId,
-  );
+}): Promise<string> {
+  const adminSb = createSupabaseServerAdminClient();
+  if (adminSb) {
+    const nowIso = new Date().toISOString();
+    const { data, error } = await adminSb
+      .from('project_repositories')
+      .insert({
+        project_id: params.projectId,
+        github_repo_id: params.githubRepoId,
+        owner_login: params.ownerLogin,
+        repo_name: params.repoName,
+        full_name: params.fullName,
+        repo_url: params.repoUrl,
+        ownership_type: params.ownershipType,
+        default_branch: params.defaultBranch,
+        is_private: params.isPrivate,
+        webhook_id: params.webhookId,
+        webhook_status: params.webhookStatus,
+        last_synced_at: nowIso,
+        last_sync_error: '',
+        connected_by: UUID_RE.test(params.userId) ? params.userId : null,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .single();
+    if (error || !data) throw new Error(error?.message || 'Failed to save repository record.');
 
-  // Also keep projects.github_repo_url in sync so existing project views stay accurate
-  db.prepare(`UPDATE projects SET github_repo_url = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    params.repoUrl,
-    params.projectId,
-  );
-  return id;
+    await adminSb
+      .from('projects')
+      .update({ github_repo_url: params.repoUrl, updated_at: nowIso })
+      .eq('id', params.projectId);
+    return String(data.id);
+  }
+  throw new Error('Database service (Supabase) is not configured.');
 }
 
 router.post('/projects/:slug/github/create', requireActiveMember, async (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -688,9 +748,15 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
     return;
   }
 
-  const existingForProject = db
-    .prepare('SELECT id, full_name FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as { id: string; full_name: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let existingForProject: { id: string; full_name: string } | undefined;
+  const { data: existingCreateData } = await adminSb
+    .from('project_repositories')
+    .select('id, full_name')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (existingCreateData) existingForProject = { id: String(existingCreateData.id), full_name: String(existingCreateData.full_name) };
   if (existingForProject) {
     res.status(409).json({
       error: `This project is already connected to ${existingForProject.full_name}. Disconnect it first to replace it.`,
@@ -710,7 +776,7 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
     return;
   }
 
-  const creds = getDecryptedTokenForUser(req.authUser!.id);
+  const creds = await getDecryptedTokenForUser(req.authUser!.id);
   if (!creds) {
     res.status(400).json({ code: 'GITHUB_NOT_CONNECTED', error: 'Connect your GitHub account in Settings first.' });
     return;
@@ -756,7 +822,7 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
   };
 
   const webhook = await tryRegisterWebhook(repo.full_name, creds.token);
-  const id = saveProjectRepoRecord({
+  const id = await saveProjectRepoRecord({
     projectId: project.id,
     userId: req.authUser!.id,
     githubRepoId: repo.id,
@@ -771,11 +837,19 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
     webhookStatus: webhook.status,
   });
 
-  recordAuditLog(req.authUser!.id, 'GITHUB_REPO_CREATED', 'project', project.id, {
-    fullName: repo.full_name,
-    ownershipType: parsed.data.ownershipType,
-    webhookStatus: webhook.status,
-  });
+  if (adminSb) {
+    await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_REPO_CREATED', 'project', project.id, {
+      fullName: repo.full_name,
+      ownershipType: parsed.data.ownershipType,
+      webhookStatus: webhook.status,
+    });
+  } else {
+    await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_REPO_CREATED', 'project', project.id, {
+      fullName: repo.full_name,
+      ownershipType: parsed.data.ownershipType,
+      webhookStatus: webhook.status,
+    });
+  }
 
   res.status(201).json({
     id,
@@ -786,7 +860,7 @@ router.post('/projects/:slug/github/create', requireActiveMember, async (req: Au
 });
 
 router.post('/projects/:slug/github/connect', requireActiveMember, async (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -796,9 +870,15 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
     return;
   }
 
-  const existingForProject = db
-    .prepare('SELECT id, full_name FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as { id: string; full_name: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let existingForProject: { id: string; full_name: string } | undefined;
+  const { data: existingConnData } = await adminSb
+    .from('project_repositories')
+    .select('id, full_name')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (existingConnData) existingForProject = { id: String(existingConnData.id), full_name: String(existingConnData.full_name) };
   if (existingForProject) {
     res.status(409).json({
       error: `This project is already connected to ${existingForProject.full_name}. Disconnect it first to replace it.`,
@@ -813,7 +893,7 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
     return;
   }
 
-  const creds = getDecryptedTokenForUser(req.authUser!.id);
+  const creds = await getDecryptedTokenForUser(req.authUser!.id);
   if (!creds) {
     res.status(400).json({ code: 'GITHUB_NOT_CONNECTED', error: 'Connect your GitHub account in Settings first.' });
     return;
@@ -837,12 +917,23 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
     owner?: { login?: string; type?: string };
   };
 
-  const duplicate = db
-    .prepare('SELECT p.title FROM project_repositories pr JOIN projects p ON p.id = pr.project_id WHERE pr.github_repo_id = ?')
-    .get(repo.id) as { title: string } | undefined;
-  if (duplicate) {
+  let duplicateTitle: string | undefined;
+  const { data: dupRepo } = await adminSb
+    .from('project_repositories')
+    .select('project_id')
+    .eq('github_repo_id', repo.id)
+    .maybeSingle();
+  if (dupRepo?.project_id) {
+    const { data: dupProj } = await adminSb
+      .from('projects')
+      .select('title')
+      .eq('id', dupRepo.project_id)
+      .maybeSingle();
+    duplicateTitle = dupProj?.title ? String(dupProj.title) : 'another project';
+  }
+  if (duplicateTitle) {
     res.status(409).json({
-      error: `${repo.full_name} is already linked to another DEVBUILD project (${duplicate.title}). Each repository can only link to one primary project.`,
+      error: `${repo.full_name} is already linked to another DEVBUILD project (${duplicateTitle}). Each repository can only link to one primary project.`,
     });
     return;
   }
@@ -854,7 +945,7 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
       : 'creator';
 
   const webhook = await tryRegisterWebhook(repo.full_name, creds.token);
-  const id = saveProjectRepoRecord({
+  const id = await saveProjectRepoRecord({
     projectId: project.id,
     userId: req.authUser!.id,
     githubRepoId: repo.id,
@@ -869,10 +960,17 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
     webhookStatus: webhook.status,
   });
 
-  recordAuditLog(req.authUser!.id, 'GITHUB_REPO_CONNECTED', 'project', project.id, {
-    fullName: repo.full_name,
-    webhookStatus: webhook.status,
-  });
+  if (adminSb) {
+    await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_REPO_CONNECTED', 'project', project.id, {
+      fullName: repo.full_name,
+      webhookStatus: webhook.status,
+    });
+  } else {
+    await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_REPO_CONNECTED', 'project', project.id, {
+      fullName: repo.full_name,
+      webhookStatus: webhook.status,
+    });
+  }
 
   res.status(201).json({
     id,
@@ -882,8 +980,8 @@ router.post('/projects/:slug/github/connect', requireActiveMember, async (req: A
   });
 });
 
-router.delete('/projects/:slug/github', requireActiveMember, (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+router.delete('/projects/:slug/github', requireActiveMember, async (req: AuthedRequest, res) => {
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -893,16 +991,26 @@ router.delete('/projects/:slug/github', requireActiveMember, (req: AuthedRequest
     return;
   }
 
-  const existing = db
-    .prepare('SELECT id, full_name FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as { id: string; full_name: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let existing: { id: string; full_name: string } | undefined;
+  const { data: existingDelData } = await adminSb
+    .from('project_repositories')
+    .select('id, full_name')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (existingDelData) existing = { id: String(existingDelData.id), full_name: String(existingDelData.full_name) };
   if (!existing) {
     res.status(404).json({ error: 'No GitHub repository is connected to this project.' });
     return;
   }
 
-  db.prepare('DELETE FROM project_repositories WHERE id = ?').run(existing.id);
-  recordAuditLog(req.authUser!.id, 'GITHUB_REPO_DISCONNECTED', 'project', project.id, {
+  if (!adminSb) {
+    res.status(503).json({ error: 'Database service (Supabase) is not configured.' });
+    return;
+  }
+  await adminSb.from('project_repositories').delete().eq('id', existing.id);
+  await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_REPO_DISCONNECTED', 'project', project.id, {
     fullName: existing.full_name,
   });
   res.json({ disconnected: true });
@@ -910,7 +1018,7 @@ router.delete('/projects/:slug/github', requireActiveMember, (req: AuthedRequest
 
 // ==================== LIVE PROJECT GITHUB OVERVIEW ====================
 router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -920,9 +1028,9 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
     return;
   }
 
-  const repoRow = db
-    .prepare('SELECT * FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let repoRow:
     | {
         id: string;
         github_repo_id: number;
@@ -932,7 +1040,7 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
         repo_url: string;
         ownership_type: 'creator' | 'organization';
         default_branch: string;
-        is_private: number;
+        is_private: number | boolean;
         webhook_id: number | null;
         webhook_status: string;
         last_synced_at: string | null;
@@ -941,8 +1049,15 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
       }
     | undefined;
 
+  const { data: repoRowData } = await adminSb
+    .from('project_repositories')
+    .select('*')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (repoRowData) repoRow = repoRowData as typeof repoRow;
+
   const cfg = getGithubOAuthConfig();
-  const userCreds = getDecryptedTokenForUser(req.authUser!.id);
+  const userCreds = await getDecryptedTokenForUser(req.authUser!.id);
 
   if (!repoRow) {
     res.json({
@@ -957,27 +1072,24 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
 
   // Prefer the viewing member's GitHub token so GitHub's actual permission model is respected;
   // fall back to the connector's token ONLY for non-sensitive read when the project owner connected it.
-  const connectorCreds = repoRow.connected_by ? getDecryptedTokenForUser(repoRow.connected_by) : null;
+  const connectorCreds = repoRow.connected_by ? await getDecryptedTokenForUser(repoRow.connected_by) : null;
   const activeToken = userCreds?.token || connectorCreds?.token || null;
 
-  const storedInvites = db
-    .prepare(
-      `SELECT id, user_id, github_username, permission, status, last_error, updated_at
-       FROM github_collaborator_invites
-       WHERE project_id = ?
-       ORDER BY updated_at DESC`,
-    )
-    .all(project.id);
-
-  const storedActivity = db
-    .prepare(
-      `SELECT id, event_type, external_id, title, author_login, branch, url, summary, occurred_at
-       FROM github_activity
-       WHERE project_id = ?
-       ORDER BY occurred_at DESC
-       LIMIT 30`,
-    )
-    .all(project.id);
+  const [invRes, actRes] = await Promise.all([
+    adminSb
+      .from('github_collaborator_invites')
+      .select('id, user_id, github_username, permission, status, last_error, updated_at')
+      .eq('project_id', project.id)
+      .order('updated_at', { ascending: false }),
+    adminSb
+      .from('github_activity')
+      .select('id, event_type, external_id, title, author_login, branch, url, summary, occurred_at')
+      .eq('project_id', project.id)
+      .order('occurred_at', { ascending: false })
+      .limit(30),
+  ]);
+  const storedInvites: unknown[] = invRes.data || [];
+  const storedActivity: unknown[] = actRes.data || [];
 
   const baseResponse = {
     oauthConfigured: cfg.configured,
@@ -1073,10 +1185,12 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
 
   if (!metaRes.ok) {
     const errMsg = metaRes.error || 'Could not synchronize with GitHub.';
-    db.prepare(`UPDATE project_repositories SET last_sync_error = ?, updated_at = datetime('now') WHERE id = ?`).run(
-      errMsg,
-      repoRow.id,
-    );
+    if (adminSb) {
+      await adminSb
+        .from('project_repositories')
+        .update({ last_sync_error: errMsg, updated_at: new Date().toISOString() })
+        .eq('id', repoRow.id);
+    }
     baseResponse.syncError = errMsg;
     baseResponse.repository.lastSyncError = errMsg;
     res.json(baseResponse);
@@ -1195,11 +1309,21 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
     if (iss.state === 'closed') touch(iss.author).issuesResolved += 1;
   }
 
-  db.prepare(
-    `UPDATE project_repositories SET last_synced_at = datetime('now'), last_sync_error = '', default_branch = ?, is_private = ?, updated_at = datetime('now') WHERE id = ?`,
-  ).run(String(meta.default_branch || repoRow.default_branch), meta.private ? 1 : 0, repoRow.id);
+  const nowIso = new Date().toISOString();
+  if (adminSb) {
+    await adminSb
+      .from('project_repositories')
+      .update({
+        last_synced_at: nowIso,
+        last_sync_error: '',
+        default_branch: String(meta.default_branch || repoRow.default_branch),
+        is_private: Boolean(meta.private),
+        updated_at: nowIso,
+      })
+      .eq('id', repoRow.id);
+  }
 
-  baseResponse.repository.lastSyncedAt = new Date().toISOString();
+  baseResponse.repository.lastSyncedAt = nowIso;
   baseResponse.repository.lastSyncError = '';
   baseResponse.live = {
     description: String(meta.description || ''),
@@ -1222,7 +1346,7 @@ router.get('/projects/:slug/github', requireActiveMember, async (req: AuthedRequ
 
 // ==================== COLLABORATOR ACCESS ====================
 router.post('/projects/:slug/github/collaborators', requireActiveMember, async (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1232,9 +1356,15 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
     return;
   }
 
-  const repoRow = db
-    .prepare('SELECT id, full_name FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as { id: string; full_name: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let repoRow: { id: string; full_name: string } | undefined;
+  const { data } = await adminSb
+    .from('project_repositories')
+    .select('id, full_name')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (data) repoRow = { id: String(data.id), full_name: String(data.full_name) };
   if (!repoRow) {
     res.status(400).json({ error: 'Connect a GitHub repository to this project first.' });
     return;
@@ -1251,12 +1381,13 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
     return;
   }
 
-  const creds = getDecryptedTokenForUser(req.authUser!.id);
+  const creds = await getDecryptedTokenForUser(req.authUser!.id);
   if (!creds) {
     res.status(400).json({ error: 'Connect your GitHub account in Settings first.' });
     return;
   }
 
+  const safeTargetUserId = parsed.data.userId && UUID_RE.test(parsed.data.userId) ? parsed.data.userId : null;
   const ghRes = await githubFetch(
     `/repos/${repoRow.full_name}/collaborators/${encodeURIComponent(parsed.data.githubUsername)}`,
     creds.token,
@@ -1267,12 +1398,18 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
   );
 
   if (!ghRes.ok) {
-    db.prepare(`
-      INSERT INTO github_collaborator_invites (id, project_id, user_id, github_username, permission, status, last_error, updated_at)
-      VALUES (?, ?, ?, ?, ?, 'failed', ?, datetime('now'))
-      ON CONFLICT(project_id, github_username) DO UPDATE SET
-        permission = excluded.permission, status = 'failed', last_error = excluded.last_error, updated_at = datetime('now')
-    `).run(uid(), project.id, parsed.data.userId || null, parsed.data.githubUsername, parsed.data.permission, ghRes.error || 'Failed');
+    await adminSb.from('github_collaborator_invites').upsert(
+      {
+        project_id: project.id,
+        user_id: safeTargetUserId,
+        github_username: parsed.data.githubUsername,
+        permission: parsed.data.permission,
+        status: 'failed',
+        last_error: ghRes.error || 'Failed',
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'project_id,github_username' },
+    );
 
     res.status(ghRes.status === 401 ? 401 : 400).json({
       error: ghRes.error || 'GitHub rejected the collaborator invitation.',
@@ -1281,15 +1418,17 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
   }
 
   const inviteStatus = ghRes.status === 204 ? 'accepted' : 'invited';
-  db.prepare(`
-    INSERT INTO github_collaborator_invites (id, project_id, user_id, github_username, permission, status, last_error, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, '', datetime('now'))
-    ON CONFLICT(project_id, github_username) DO UPDATE SET
-      user_id = COALESCE(excluded.user_id, github_collaborator_invites.user_id),
-      permission = excluded.permission, status = excluded.status, last_error = '', updated_at = datetime('now')
-  `).run(uid(), project.id, parsed.data.userId || null, parsed.data.githubUsername, parsed.data.permission, inviteStatus);
-
-  recordAuditLog(req.authUser!.id, 'GITHUB_COLLABORATOR_INVITED', 'project', project.id, {
+  const payload: Record<string, unknown> = {
+    project_id: project.id,
+    github_username: parsed.data.githubUsername,
+    permission: parsed.data.permission,
+    status: inviteStatus,
+    last_error: '',
+    updated_at: new Date().toISOString(),
+  };
+  if (safeTargetUserId) payload.user_id = safeTargetUserId;
+  await adminSb.from('github_collaborator_invites').upsert(payload, { onConflict: 'project_id,github_username' });
+  await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_COLLABORATOR_INVITED', 'project', project.id, {
     githubUsername: parsed.data.githubUsername,
     permission: parsed.data.permission,
     status: inviteStatus,
@@ -1305,7 +1444,7 @@ router.post('/projects/:slug/github/collaborators', requireActiveMember, async (
 });
 
 router.delete('/projects/:slug/github/collaborators/:username', requireActiveMember, async (req: AuthedRequest, res) => {
-  const { project, membership } = getProjectAndMembership(req.params.slug, req.authUser!.id);
+  const { project, membership } = await getProjectAndMembership(req.params.slug, req.authUser!.id);
   if (!project) {
     res.status(404).json({ error: 'Project not found.' });
     return;
@@ -1315,16 +1454,22 @@ router.delete('/projects/:slug/github/collaborators/:username', requireActiveMem
     return;
   }
 
-  const repoRow = db
-    .prepare('SELECT id, full_name FROM project_repositories WHERE project_id = ?')
-    .get(project.id) as { id: string; full_name: string } | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  let repoRow: { id: string; full_name: string } | undefined;
+  const { data } = await adminSb
+    .from('project_repositories')
+    .select('id, full_name')
+    .eq('project_id', project.id)
+    .maybeSingle();
+  if (data) repoRow = { id: String(data.id), full_name: String(data.full_name) };
   if (!repoRow) {
     res.status(404).json({ error: 'No connected repository.' });
     return;
   }
 
   const username = req.params.username.trim();
-  const creds = getDecryptedTokenForUser(req.authUser!.id);
+  const creds = await getDecryptedTokenForUser(req.authUser!.id);
   if (!creds) {
     res.status(400).json({ error: 'Connect your GitHub account in Settings first.' });
     return;
@@ -1338,16 +1483,19 @@ router.delete('/projects/:slug/github/collaborators/:username', requireActiveMem
     return;
   }
 
-  db.prepare(`UPDATE github_collaborator_invites SET status = 'revoked', updated_at = datetime('now') WHERE project_id = ? AND github_username = ?`).run(
-    project.id,
-    username,
-  );
-  recordAuditLog(req.authUser!.id, 'GITHUB_COLLABORATOR_REVOKED', 'project', project.id, { githubUsername: username });
+  await adminSb
+    .from('github_collaborator_invites')
+    .update({ status: 'revoked', updated_at: new Date().toISOString() })
+    .eq('project_id', project.id)
+    .eq('github_username', username);
+  await writeSupabaseAuditLog(req.authUser!.id, 'GITHUB_COLLABORATOR_REVOKED', 'project', project.id, {
+    githubUsername: username,
+  });
   res.json({ revoked: true });
 });
 
 // ==================== WEBHOOK HANDLER (RAW BODY, HMAC-SHA256) ====================
-export function handleGitHubWebhook(req: Request, res: Response): void {
+export async function handleGitHubWebhook(req: Request, res: Response): Promise<void> {
   const secret = (process.env.GITHUB_WEBHOOK_SECRET || '').trim();
   if (!secret) {
     res.status(503).json({ error: 'Webhook secret is not configured on the server.' });
@@ -1384,14 +1532,32 @@ export function handleGitHubWebhook(req: Request, res: Response): void {
     return;
   }
 
-  const linked = db
-    .prepare(
-      `SELECT pr.id, pr.project_id, p.slug, p.title
-       FROM project_repositories pr
-       JOIN projects p ON p.id = pr.project_id
-       WHERE pr.github_repo_id = ?`,
-    )
-    .get(githubRepoId) as { id: string; project_id: string; slug: string; title: string } | undefined;
+  const adminSb = createSupabaseServerAdminClient();
+  if (!adminSb) {
+    res.status(503).json({ error: 'Database service (Supabase) is not configured.' });
+    return;
+  }
+  let linked: { id: string; project_id: string; slug: string; title: string } | undefined;
+  const { data: pr } = await adminSb
+    .from('project_repositories')
+    .select('id, project_id')
+    .eq('github_repo_id', githubRepoId)
+    .maybeSingle();
+  if (pr?.project_id) {
+    const { data: proj } = await adminSb
+      .from('projects')
+      .select('slug, title')
+      .eq('id', pr.project_id)
+      .maybeSingle();
+    if (proj) {
+      linked = {
+        id: String(pr.id),
+        project_id: String(pr.project_id),
+        slug: String(proj.slug),
+        title: String(proj.title),
+      };
+    }
+  }
 
   if (!linked) {
     res.status(202).json({ ignored: true });
@@ -1453,31 +1619,51 @@ export function handleGitHubWebhook(req: Request, res: Response): void {
     return;
   }
 
-  db.prepare(`
-    INSERT OR IGNORE INTO github_activity (
-      id, project_id, repo_id, event_type, external_id, title, author_login, branch, url, summary, occurred_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  `).run(uid(), linked.project_id, linked.id, eventType, externalId, title, senderLogin, branch, url, summary);
+  try {
+    if (adminSb) {
+      const nowIso = new Date().toISOString();
+      const { error: actErr } = await adminSb.from('github_activity').insert({
+        project_id: linked.project_id,
+        repo_id: linked.id,
+        event_type: eventType,
+        external_id: externalId,
+        title,
+        author_login: senderLogin,
+        branch,
+        url,
+        summary,
+        occurred_at: nowIso,
+      });
+      if (actErr && actErr.code !== '23505') {
+        console.error('[DEVBUILD GitHub Webhook] Activity insert failed:', actErr.message);
+      }
 
-  db.prepare(`UPDATE project_repositories SET last_synced_at = datetime('now'), webhook_status = 'active' WHERE id = ?`).run(
-    linked.id,
-  );
+      await adminSb
+        .from('project_repositories')
+        .update({ last_synced_at: nowIso, webhook_status: 'active', updated_at: nowIso })
+        .eq('id', linked.id);
 
-  // Notify project members of relevant GitHub activity
-  const members = db
-    .prepare('SELECT user_id FROM project_members WHERE project_id = ?')
-    .all(linked.project_id) as Array<{ user_id: string }>;
+      const { data: members } = await adminSb
+        .from('project_members')
+        .select('user_id')
+        .eq('project_id', linked.project_id);
 
-  for (const m of members) {
-    const notifId = createNotification({
-      userId: m.user_id,
-      type: 'project_update',
-      title: `[GitHub] ${linked.title}`,
-      body: `${senderLogin ? `@${senderLogin}: ` : ''}${title}`,
-      linkUrl: `/app/projects/${linked.slug}/workspace`,
-    });
-    if (notifId) broadcastToUser(m.user_id, 'notification:new', { id: notifId });
+      for (const m of members || []) {
+        const memberId = String(m.user_id);
+        const notifId = await createSupabaseNotification({
+          userId: memberId,
+          type: 'project_update',
+          title: `[GitHub] ${linked.title}`,
+          body: `${senderLogin ? `@${senderLogin}: ` : ''}${title}`,
+          linkUrl: `/app/projects/${linked.slug}/workspace`,
+        });
+        if (notifId) broadcastToUser(memberId, 'notification:new', { id: notifId });
+      }
+    }
+  } catch (err) {
+    console.error('[DEVBUILD GitHub Webhook] Processing error:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({ error: 'Webhook processing failed.' });
+    return;
   }
 
   res.json({ ok: true });

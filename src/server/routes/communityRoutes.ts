@@ -1,18 +1,49 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { createNotification, db, slugify, uid } from '../db.ts';
-import { requireActiveMember, safeJsonArray, sanitizeUrl, type AuthedRequest } from '../auth.ts';
+import { requireSupabaseAdmin, slugify } from '../helpers.ts';
+import { requireActiveMember, sanitizeUrl, type AuthedRequest } from '../auth.ts';
 import { broadcastToUser } from '../realtime.ts';
+import {
+  createSupabaseNotification,
+  toStringArray,
+} from '../supabase.ts';
+
+async function notifyUser(params: {
+  userId: string;
+  type: string;
+  title: string;
+  body: string;
+  linkUrl?: string;
+  dedupeKey?: string;
+}): Promise<void> {
+  const id = await createSupabaseNotification(params);
+  if (id) {
+    broadcastToUser(params.userId, 'notification:new', { id, type: params.type });
+  }
+}
 
 const router = Router();
 
 // ==================== COMMUNITY DISCUSSIONS ====================
-router.get('/discussions/categories', requireActiveMember, (_req, res) => {
-  const categories = db.prepare('SELECT * FROM discussion_categories ORDER BY sort_order ASC').all();
-  res.json({ categories });
+router.get('/discussions/categories', requireActiveMember, async (_req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    const { data, error } = await adminSb
+      .from('discussion_categories')
+      .select('*')
+      .order('sort_order', { ascending: true });
+    if (error) {
+      res.status(500).json({ error: 'Unable to load discussion categories.' });
+      return;
+    }
+    res.json({ categories: data || [] });
+  } catch {
+    res.status(500).json({ error: 'Unable to load discussion categories.' });
+  }
 });
 
-router.get('/discussions', requireActiveMember, (req: AuthedRequest, res) => {
+router.get('/discussions', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
   const q = String(req.query.q || '').trim().toLowerCase();
   const categoryId = String(req.query.categoryId || '').trim();
@@ -21,63 +52,94 @@ router.get('/discussions', requireActiveMember, (req: AuthedRequest, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const limit = Math.min(25, Math.max(5, Number(req.query.limit || 12)));
   const offset = (page - 1) * limit;
-
   const isMod = ['moderator', 'admin', 'super_admin'].includes(req.authUser!.role);
 
-  let where = isMod ? 'd.is_deleted = 0' : 'd.is_deleted = 0 AND d.is_hidden = 0';
-  const params: Array<string | number> = [];
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    let query = adminSb.from('discussions').select('*').eq('is_deleted', false);
+    if (!isMod) query = query.eq('is_hidden', false);
+    if (categoryId) query = query.eq('category_id', categoryId);
 
-  if (q) {
-    where += ' AND (LOWER(d.title) LIKE ? OR LOWER(d.body) LIKE ? OR LOWER(d.tags) LIKE ?)';
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+    const [discRes, catsRes, profilesRes, reactsRes, commentsRes, bookmarksRes] = await Promise.all([
+      query.order('created_at', { ascending: false }),
+      adminSb.from('discussion_categories').select('id, name, slug'),
+      adminSb.from('profiles').select('user_id, username, display_name, full_name, avatar_url, specialisation'),
+      adminSb.from('discussion_reactions').select('discussion_id, user_id'),
+      adminSb.from('discussion_comments').select('discussion_id, is_deleted, is_hidden').eq('is_deleted', false).eq('is_hidden', false),
+      adminSb.from('discussion_bookmarks').select('discussion_id').eq('user_id', userId),
+    ]);
+
+    if (discRes.error) {
+      res.status(500).json({ error: 'Unable to load discussions.' });
+      return;
+    }
+
+    const catMap = new Map((catsRes.data || []).map((c) => [String(c.id), c]));
+    const profMap = new Map((profilesRes.data || []).map((p) => [String(p.user_id), p]));
+    const bookmarkSet = new Set((bookmarksRes.data || []).map((b) => String(b.discussion_id)));
+    const reactCounts = new Map<string, number>();
+    const myReacts = new Set<string>();
+    for (const r of reactsRes.data || []) {
+      const k = String(r.discussion_id);
+      reactCounts.set(k, (reactCounts.get(k) || 0) + 1);
+      if (String(r.user_id) === userId) myReacts.add(k);
+    }
+    const commentCounts = new Map<string, number>();
+    for (const c of commentsRes.data || []) {
+      const k = String(c.discussion_id);
+      commentCounts.set(k, (commentCounts.get(k) || 0) + 1);
+    }
+
+    const filtered = (discRes.data || []).filter((d) => {
+      const id = String(d.id);
+      if (bookmarkedOnly && !bookmarkSet.has(id)) return false;
+      if (q) {
+        const tags = toStringArray(d.tags).join(' ').toLowerCase();
+        const hay = `${String(d.title || '').toLowerCase()} ${String(d.body || '').toLowerCase()} ${tags}`;
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const enriched = filtered.map((d) => {
+      const id = String(d.id);
+      const cat = catMap.get(String(d.category_id));
+      const author = profMap.get(String(d.author_id));
+      return {
+        ...d,
+        tags: toStringArray(d.tags),
+        category_name: cat?.name || 'General',
+        category_slug: cat?.slug || 'general',
+        author_username: author?.username || 'member',
+        author_name: author?.display_name || author?.full_name || 'Member',
+        author_avatar: author?.avatar_url || null,
+        author_specialisation: author?.specialisation || '',
+        reaction_count: reactCounts.get(id) || 0,
+        comment_count: commentCounts.get(id) || 0,
+        isHidden: Boolean(d.is_hidden),
+        hasReacted: myReacts.has(id),
+        isBookmarked: bookmarkSet.has(id),
+      };
+    });
+
+    if (sort === 'popular') {
+      enriched.sort((a, b) => {
+        const sa = a.reaction_count + a.comment_count * 2;
+        const sb = b.reaction_count + b.comment_count * 2;
+        if (sb !== sa) return sb - sa;
+        return String(b.created_at).localeCompare(String(a.created_at));
+      });
+    }
+
+    const total = enriched.length;
+    res.json({
+      discussions: enriched.slice(offset, offset + limit),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to load discussions.' });
   }
-  if (categoryId) {
-    where += ' AND d.category_id = ?';
-    params.push(categoryId);
-  }
-  if (bookmarkedOnly) {
-    where += ' AND EXISTS (SELECT 1 FROM discussion_bookmarks dbk WHERE dbk.discussion_id = d.id AND dbk.user_id = ?)';
-    params.push(userId);
-  }
-
-  const total = (
-    db.prepare(`SELECT COUNT(*) as c FROM discussions d WHERE ${where}`).get(...params) as { c: number }
-  ).c;
-
-  const orderClause =
-    sort === 'popular'
-      ? '(reaction_count + comment_count * 2) DESC, d.created_at DESC'
-      : 'd.created_at DESC';
-
-  const rows = db
-    .prepare(
-      `SELECT d.*, dc.name as category_name, dc.slug as category_slug,
-              pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar, pr.specialisation as author_specialisation,
-              (SELECT COUNT(*) FROM discussion_reactions dr WHERE dr.discussion_id = d.id) as reaction_count,
-              (SELECT COUNT(*) FROM discussion_comments dc2 WHERE dc2.discussion_id = d.id AND dc2.is_deleted = 0 AND dc2.is_hidden = 0) as comment_count,
-              EXISTS(SELECT 1 FROM discussion_reactions dr WHERE dr.discussion_id = d.id AND dr.user_id = ?) as has_reacted,
-              EXISTS(SELECT 1 FROM discussion_bookmarks dbk WHERE dbk.discussion_id = d.id AND dbk.user_id = ?) as is_bookmarked
-       FROM discussions d
-       JOIN discussion_categories dc ON dc.id = d.category_id
-       JOIN profiles pr ON pr.user_id = d.author_id
-       WHERE ${where}
-       ORDER BY ${orderClause}
-       LIMIT ? OFFSET ?`,
-    )
-    .all(userId, userId, ...params, limit, offset) as Array<Record<string, unknown>>;
-
-  const discussions = rows.map((r) => ({
-    ...r,
-    tags: safeJsonArray(r.tags as string),
-    isHidden: Boolean(r.is_hidden),
-    hasReacted: Boolean(r.has_reacted),
-    isBookmarked: Boolean(r.is_bookmarked),
-  }));
-
-  res.json({
-    discussions,
-    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
-  });
 });
 
 const discussionSchema = z.object({
@@ -87,87 +149,132 @@ const discussionSchema = z.object({
   tags: z.array(z.string()).max(8).optional().default([]),
 });
 
-router.post('/discussions', requireActiveMember, (req: AuthedRequest, res) => {
-  const flag = db.prepare(`SELECT enabled FROM feature_flags WHERE key = 'community_discussions'`).get() as
-    | { enabled: number }
-    | undefined;
-  if (flag && flag.enabled === 0) {
-    res.status(403).json({ error: 'Community discussions are currently disabled.' });
-    return;
-  }
-
+router.post('/discussions', requireActiveMember, async (req: AuthedRequest, res) => {
   const parsed = discussionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Provide a discussion title, category, and body (min 10 chars).' });
     return;
   }
-
-  const id = uid();
-  db.prepare(`
-    INSERT INTO discussions (id, author_id, category_id, title, body, tags)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    req.authUser!.id,
-    parsed.data.categoryId,
-    parsed.data.title.trim(),
-    parsed.data.body.trim(),
-    JSON.stringify(parsed.data.tags.map((t) => t.trim()).filter(Boolean)),
-  );
-
-  res.status(201).json({ id });
-});
-
-router.get('/discussions/:id', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const isMod = ['moderator', 'admin', 'super_admin'].includes(req.authUser!.role);
-
-  const row = db
-    .prepare(
-      `SELECT d.*, dc.name as category_name,
-              pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar, pr.specialisation as author_specialisation,
-              (SELECT COUNT(*) FROM discussion_reactions dr WHERE dr.discussion_id = d.id) as reaction_count,
-              EXISTS(SELECT 1 FROM discussion_reactions dr WHERE dr.discussion_id = d.id AND dr.user_id = ?) as has_reacted,
-              EXISTS(SELECT 1 FROM discussion_bookmarks dbk WHERE dbk.discussion_id = d.id AND dbk.user_id = ?) as is_bookmarked
-       FROM discussions d
-       JOIN discussion_categories dc ON dc.id = d.category_id
-       JOIN profiles pr ON pr.user_id = d.author_id
-       WHERE d.id = ? AND d.is_deleted = 0`,
-    )
-    .get(userId, userId, req.params.id) as Record<string, unknown> | undefined;
-
-  if (!row || (row.is_hidden && !isMod && row.author_id !== userId)) {
-    res.status(404).json({ error: 'Discussion not found.' });
+  const cleanTags = parsed.data.tags.map((t) => t.trim()).filter(Boolean);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: flag } = await adminSb
+    .from('feature_flags')
+    .select('enabled')
+    .eq('key', 'community_discussions')
+    .maybeSingle();
+  if (flag && flag.enabled === false) {
+    res.status(403).json({ error: 'Community discussions are currently disabled.' });
     return;
   }
-
-  const comments = db
-    .prepare(
-      `SELECT c.*, pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar, pr.specialisation as author_specialisation
-       FROM discussion_comments c
-       JOIN profiles pr ON pr.user_id = c.author_id
-       WHERE c.discussion_id = ? AND c.is_deleted = 0 ${isMod ? '' : 'AND c.is_hidden = 0'}
-       ORDER BY c.created_at ASC`,
-    )
-    .all(req.params.id);
-
-  res.json({
-    discussion: {
-      ...row,
-      tags: safeJsonArray(row.tags as string),
-      isHidden: Boolean(row.is_hidden),
-      hasReacted: Boolean(row.has_reacted),
-      isBookmarked: Boolean(row.is_bookmarked),
-    },
-    comments,
-  });
+  const { data: created, error } = await adminSb
+    .from('discussions')
+    .insert({
+      author_id: req.authUser!.id,
+      category_id: parsed.data.categoryId,
+      title: parsed.data.title.trim(),
+      body: parsed.data.body.trim(),
+      tags: cleanTags,
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to create discussion.' });
+    return;
+  }
+  res.status(201).json({ id: created.id });
 });
 
-router.patch('/discussions/:id', requireActiveMember, (req: AuthedRequest, res) => {
+router.get('/discussions/:id', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const existing = db.prepare('SELECT author_id FROM discussions WHERE id = ? AND is_deleted = 0').get(req.params.id) as
-    | { author_id: string }
-    | undefined;
+  const isMod = ['moderator', 'admin', 'super_admin'].includes(req.authUser!.role);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    const { data: row, error } = await adminSb
+      .from('discussions')
+      .select('*')
+      .eq('id', req.params.id)
+      .eq('is_deleted', false)
+      .maybeSingle();
+    if (error) {
+      res.status(500).json({ error: 'Unable to load discussion.' });
+      return;
+    }
+    if (!row || (row.is_hidden && !isMod && row.author_id !== userId)) {
+      res.status(404).json({ error: 'Discussion not found.' });
+      return;
+    }
+    let commentsQuery = adminSb
+      .from('discussion_comments')
+      .select('*')
+      .eq('discussion_id', row.id)
+      .eq('is_deleted', false)
+      .order('created_at', { ascending: true });
+    if (!isMod) commentsQuery = commentsQuery.eq('is_hidden', false);
+
+    const [catRes, reactsRes, myBookmarkRes, commentsRes, profilesRes] = await Promise.all([
+      adminSb.from('discussion_categories').select('name').eq('id', row.category_id).maybeSingle(),
+      adminSb.from('discussion_reactions').select('user_id').eq('discussion_id', row.id),
+      adminSb
+        .from('discussion_bookmarks')
+        .select('discussion_id')
+        .eq('discussion_id', row.id)
+        .eq('user_id', userId)
+        .maybeSingle(),
+      commentsQuery,
+      adminSb.from('profiles').select('user_id, username, display_name, full_name, avatar_url, specialisation'),
+    ]);
+    const profMap = new Map((profilesRes.data || []).map((p) => [String(p.user_id), p]));
+    const author = profMap.get(String(row.author_id));
+    const reacts = reactsRes.data || [];
+
+    res.json({
+      discussion: {
+        ...row,
+        tags: toStringArray(row.tags),
+        category_name: catRes.data?.name || 'General',
+        author_username: author?.username || 'member',
+        author_name: author?.display_name || author?.full_name || 'Member',
+        author_avatar: author?.avatar_url || null,
+        author_specialisation: author?.specialisation || '',
+        reaction_count: reacts.length,
+        isHidden: Boolean(row.is_hidden),
+        hasReacted: reacts.some((r) => String(r.user_id) === userId),
+        isBookmarked: Boolean(myBookmarkRes.data),
+      },
+      comments: (commentsRes.data || []).map((c) => {
+        const cp = profMap.get(String(c.author_id));
+        return {
+          ...c,
+          author_username: cp?.username || 'member',
+          author_name: cp?.display_name || cp?.full_name || 'Member',
+          author_avatar: cp?.avatar_url || null,
+          author_specialisation: cp?.specialisation || '',
+        };
+      }),
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to load discussion.' });
+  }
+});
+
+router.patch('/discussions/:id', requireActiveMember, async (req: AuthedRequest, res) => {
+  const userId = req.authUser!.id;
+  const title = String(req.body?.title || '').trim();
+  const body = String(req.body?.body || '').trim();
+  if (title.length < 4 || body.length < 10) {
+    res.status(400).json({ error: 'Invalid title or body.' });
+    return;
+  }
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: existing } = await adminSb
+    .from('discussions')
+    .select('author_id')
+    .eq('id', req.params.id)
+    .eq('is_deleted', false)
+    .maybeSingle();
   if (!existing) {
     res.status(404).json({ error: 'Discussion not found.' });
     return;
@@ -176,26 +283,23 @@ router.patch('/discussions/:id', requireActiveMember, (req: AuthedRequest, res) 
     res.status(403).json({ error: 'You can only edit your own discussions.' });
     return;
   }
-  const title = String(req.body?.title || '').trim();
-  const body = String(req.body?.body || '').trim();
-  if (title.length < 4 || body.length < 10) {
-    res.status(400).json({ error: 'Invalid title or body.' });
-    return;
-  }
-  db.prepare(`UPDATE discussions SET title = ?, body = ?, updated_at = datetime('now') WHERE id = ?`).run(
-    title,
-    body,
-    req.params.id,
-  );
+  await adminSb
+    .from('discussions')
+    .update({ title, body, updated_at: new Date().toISOString() })
+    .eq('id', req.params.id);
   res.json({ ok: true });
 });
 
-router.delete('/discussions/:id', requireActiveMember, (req: AuthedRequest, res) => {
+router.delete('/discussions/:id', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
   const isMod = ['moderator', 'admin', 'super_admin'].includes(req.authUser!.role);
-  const existing = db.prepare('SELECT author_id FROM discussions WHERE id = ?').get(req.params.id) as
-    | { author_id: string }
-    | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: existing } = await adminSb
+    .from('discussions')
+    .select('author_id')
+    .eq('id', req.params.id)
+    .maybeSingle();
   if (!existing) {
     res.status(404).json({ error: 'Discussion not found.' });
     return;
@@ -204,116 +308,150 @@ router.delete('/discussions/:id', requireActiveMember, (req: AuthedRequest, res)
     res.status(403).json({ error: 'Not authorized to delete this discussion.' });
     return;
   }
-  db.prepare(`UPDATE discussions SET is_deleted = 1, updated_at = datetime('now') WHERE id = ?`).run(req.params.id);
+  await adminSb
+    .from('discussions')
+    .update({ is_deleted: true, updated_at: new Date().toISOString() })
+    .eq('id', req.params.id);
   res.json({ ok: true });
 });
 
-router.post('/discussions/:id/comments', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/discussions/:id/comments', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const disc = db.prepare('SELECT id, author_id, title FROM discussions WHERE id = ? AND is_deleted = 0 AND is_hidden = 0').get(
-    req.params.id,
-  ) as { id: string; author_id: string; title: string } | undefined;
-  if (!disc) {
-    res.status(404).json({ error: 'Discussion not found.' });
-    return;
-  }
   const body = String(req.body?.body || '').trim();
   const parentCommentId = req.body?.parentCommentId ? String(req.body.parentCommentId) : null;
   if (body.length < 2) {
     res.status(400).json({ error: 'Comment cannot be empty.' });
     return;
   }
-  const commentId = uid();
-  db.prepare(`
-    INSERT INTO discussion_comments (id, discussion_id, author_id, parent_comment_id, body)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(commentId, disc.id, userId, parentCommentId, body);
 
-  if (disc.author_id !== userId) {
-    const notifId = createNotification({
-      userId: disc.author_id,
-      type: 'discussion_reply',
-      title: `New reply on "${disc.title}"`,
-      body: body.slice(0, 120),
-      linkUrl: `/app/discussions/${disc.id}`,
-      dedupeKey: `disc_reply:${commentId}`,
-    });
-    if (notifId) broadcastToUser(disc.author_id, 'notification:new', { id: notifId });
-  }
-
-  if (parentCommentId) {
-    const parent = db.prepare('SELECT author_id FROM discussion_comments WHERE id = ?').get(parentCommentId) as
-      | { author_id: string }
-      | undefined;
-    if (parent && parent.author_id !== userId && parent.author_id !== disc.author_id) {
-      const notifId = createNotification({
-        userId: parent.author_id,
-        type: 'discussion_reply',
-        title: `Reply to your comment on "${disc.title}"`,
-        body: body.slice(0, 120),
-        linkUrl: `/app/discussions/${disc.id}`,
-        dedupeKey: `comment_reply:${commentId}`,
-      });
-      if (notifId) broadcastToUser(parent.author_id, 'notification:new', { id: notifId });
-    }
-  }
-
-  res.status(201).json({ id: commentId });
-});
-
-router.post('/discussions/:id/react', requireActiveMember, (req: AuthedRequest, res) => {
-  const userId = req.authUser!.id;
-  const disc = db.prepare('SELECT id, author_id, title FROM discussions WHERE id = ?').get(req.params.id) as
-    | { id: string; author_id: string; title: string }
-    | undefined;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: disc } = await adminSb
+    .from('discussions')
+    .select('id, author_id, title')
+    .eq('id', req.params.id)
+    .eq('is_deleted', false)
+    .eq('is_hidden', false)
+    .maybeSingle();
   if (!disc) {
     res.status(404).json({ error: 'Discussion not found.' });
     return;
   }
-  const existing = db
-    .prepare('SELECT 1 FROM discussion_reactions WHERE discussion_id = ? AND user_id = ?')
-    .get(disc.id, userId);
+  const { data: created, error } = await adminSb
+    .from('discussion_comments')
+    .insert({
+      discussion_id: disc.id,
+      author_id: userId,
+      parent_comment_id: parentCommentId,
+      body,
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to post comment.' });
+    return;
+  }
+  if (disc.author_id !== userId) {
+    await notifyUser({
+      userId: String(disc.author_id),
+      type: 'discussion_reply',
+      title: `New reply on "${disc.title}"`,
+      body: body.slice(0, 120),
+      linkUrl: `/app/discussions/${disc.id}`,
+      dedupeKey: `disc_reply:${created.id}`,
+    });
+  }
+  if (parentCommentId) {
+    const { data: parent } = await adminSb
+      .from('discussion_comments')
+      .select('author_id')
+      .eq('id', parentCommentId)
+      .maybeSingle();
+    if (parent && parent.author_id !== userId && parent.author_id !== disc.author_id) {
+      await notifyUser({
+        userId: String(parent.author_id),
+        type: 'discussion_reply',
+        title: `Reply to your comment on "${disc.title}"`,
+        body: body.slice(0, 120),
+        linkUrl: `/app/discussions/${disc.id}`,
+        dedupeKey: `comment_reply:${created.id}`,
+      });
+    }
+  }
+  res.status(201).json({ id: created.id });
+});
 
+router.post('/discussions/:id/react', requireActiveMember, async (req: AuthedRequest, res) => {
+  const userId = req.authUser!.id;
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: disc } = await adminSb
+    .from('discussions')
+    .select('id, author_id, title')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (!disc) {
+    res.status(404).json({ error: 'Discussion not found.' });
+    return;
+  }
+  const { data: existing } = await adminSb
+    .from('discussion_reactions')
+    .select('discussion_id')
+    .eq('discussion_id', disc.id)
+    .eq('user_id', userId)
+    .maybeSingle();
   if (existing) {
-    db.prepare('DELETE FROM discussion_reactions WHERE discussion_id = ? AND user_id = ?').run(disc.id, userId);
+    await adminSb
+      .from('discussion_reactions')
+      .delete()
+      .eq('discussion_id', disc.id)
+      .eq('user_id', userId);
     res.json({ reacted: false });
   } else {
-    db.prepare('INSERT INTO discussion_reactions (discussion_id, user_id, reaction_type) VALUES (?, ?, ?)').run(
-      disc.id,
-      userId,
-      'helpful',
-    );
+    await adminSb
+      .from('discussion_reactions')
+      .insert({ discussion_id: disc.id, user_id: userId, reaction_type: 'helpful' });
     if (disc.author_id !== userId) {
-      const notifId = createNotification({
-        userId: disc.author_id,
+      await notifyUser({
+        userId: String(disc.author_id),
         type: 'discussion_reaction',
         title: `New reaction on "${disc.title}"`,
         body: `${req.authUser!.profile?.displayName || 'A developer'} marked your discussion helpful.`,
         linkUrl: `/app/discussions/${disc.id}`,
         dedupeKey: `disc_react:${disc.id}:${userId}`,
       });
-      if (notifId) broadcastToUser(disc.author_id, 'notification:new', { id: notifId });
     }
     res.json({ reacted: true });
   }
 });
 
-router.post('/discussions/:id/bookmark', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/discussions/:id/bookmark', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const existing = db
-    .prepare('SELECT 1 FROM discussion_bookmarks WHERE discussion_id = ? AND user_id = ?')
-    .get(req.params.id, userId);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: existing } = await adminSb
+    .from('discussion_bookmarks')
+    .select('discussion_id')
+    .eq('discussion_id', req.params.id)
+    .eq('user_id', userId)
+    .maybeSingle();
   if (existing) {
-    db.prepare('DELETE FROM discussion_bookmarks WHERE discussion_id = ? AND user_id = ?').run(req.params.id, userId);
+    await adminSb
+      .from('discussion_bookmarks')
+      .delete()
+      .eq('discussion_id', req.params.id)
+      .eq('user_id', userId);
     res.json({ bookmarked: false });
   } else {
-    db.prepare('INSERT INTO discussion_bookmarks (discussion_id, user_id) VALUES (?, ?)').run(req.params.id, userId);
+    await adminSb
+      .from('discussion_bookmarks')
+      .insert({ discussion_id: req.params.id, user_id: userId });
     res.json({ bookmarked: true });
   }
 });
 
 // Report Discussion / Comment / User / Project
-router.post('/reports', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/reports', requireActiveMember, async (req: AuthedRequest, res) => {
   const schema = z.object({
     targetType: z.enum(['discussion', 'comment', 'user', 'message', 'project']),
     targetId: z.string().min(1),
@@ -325,44 +463,80 @@ router.post('/reports', requireActiveMember, (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'Valid report reason is required.' });
     return;
   }
-  const id = uid();
-  db.prepare(`
-    INSERT INTO reports (id, reporter_id, target_type, target_id, reason, details)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(id, req.authUser!.id, parsed.data.targetType, parsed.data.targetId, parsed.data.reason.trim(), parsed.data.details.trim());
-  res.status(201).json({ id });
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: rep, error } = await adminSb
+    .from('reports')
+    .insert({
+      reporter_id: req.authUser!.id,
+      target_type: parsed.data.targetType,
+      target_id: parsed.data.targetId,
+      reason: parsed.data.reason.trim(),
+      details: parsed.data.details.trim(),
+    })
+    .select('id')
+    .single();
+  if (error || !rep) {
+    res.status(500).json({ error: error?.message || 'Unable to submit report.' });
+    return;
+  }
+  res.status(201).json({ id: rep.id });
 });
 
 // ==================== CODE REVIEWS & PEER LEARNING ====================
-router.get('/code-reviews', requireActiveMember, (req: AuthedRequest, res) => {
+router.get('/code-reviews', requireActiveMember, async (req: AuthedRequest, res) => {
   const status = String(req.query.status || '').trim();
   const projectId = String(req.query.projectId || '').trim();
 
-  let where = '1=1';
-  const params: string[] = [];
-  if (status) {
-    where += ' AND cr.status = ?';
-    params.push(status);
-  }
-  if (projectId) {
-    where += ' AND cr.project_id = ?';
-    params.push(projectId);
-  }
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    let query = adminSb.from('code_reviews').select('*').order('created_at', { ascending: false });
+    if (status) query = query.eq('status', status);
+    if (projectId) query = query.eq('project_id', projectId);
 
-  const reviews = db
-    .prepare(
-      `SELECT cr.*, pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar,
-              p.title as project_title, p.slug as project_slug,
-              (SELECT COUNT(*) FROM code_review_comments crc WHERE crc.review_id = cr.id) as comment_count
-       FROM code_reviews cr
-       JOIN profiles pr ON pr.user_id = cr.author_id
-       LEFT JOIN projects p ON p.id = cr.project_id
-       WHERE ${where}
-       ORDER BY CASE cr.status WHEN 'open' THEN 1 WHEN 'in_review' THEN 2 ELSE 3 END, cr.created_at DESC`,
-    )
-    .all(...params);
-
-  res.json({ reviews });
+    const [reviewsRes, profilesRes, projectsRes, commentsRes] = await Promise.all([
+      query,
+      adminSb.from('profiles').select('user_id, username, display_name, full_name, avatar_url'),
+      adminSb.from('projects').select('id, title, slug'),
+      adminSb.from('code_review_comments').select('review_id'),
+    ]);
+    if (reviewsRes.error) {
+      res.status(500).json({ error: 'Unable to load code reviews.' });
+      return;
+    }
+    const profMap = new Map((profilesRes.data || []).map((p) => [String(p.user_id), p]));
+    const projMap = new Map((projectsRes.data || []).map((p) => [String(p.id), p]));
+    const cCounts = new Map<string, number>();
+    for (const c of commentsRes.data || []) {
+      const k = String(c.review_id);
+      cCounts.set(k, (cCounts.get(k) || 0) + 1);
+    }
+    const rank: Record<string, number> = { open: 1, in_review: 2, resolved: 3 };
+    const reviews = [...(reviewsRes.data || [])]
+      .sort((a, b) => {
+        const ra = rank[String(a.status)] || 3;
+        const rb = rank[String(b.status)] || 3;
+        if (ra !== rb) return ra - rb;
+        return String(b.created_at).localeCompare(String(a.created_at));
+      })
+      .map((cr) => {
+        const author = profMap.get(String(cr.author_id));
+        const proj = cr.project_id ? projMap.get(String(cr.project_id)) : null;
+        return {
+          ...cr,
+          author_username: author?.username || 'member',
+          author_name: author?.display_name || author?.full_name || 'Member',
+          author_avatar: author?.avatar_url || null,
+          project_title: proj?.title || null,
+          project_slug: proj?.slug || null,
+          comment_count: cCounts.get(String(cr.id)) || 0,
+        };
+      });
+    res.json({ reviews });
+  } catch {
+    res.status(500).json({ error: 'Unable to load code reviews.' });
+  }
 });
 
 const createReviewSchema = z.object({
@@ -375,7 +549,7 @@ const createReviewSchema = z.object({
   projectId: z.string().nullable().optional(),
 });
 
-router.post('/code-reviews', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/code-reviews', requireActiveMember, async (req: AuthedRequest, res) => {
   const parsed = createReviewSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Provide a valid title, repository URL, description, and feedback areas.' });
@@ -388,62 +562,81 @@ router.post('/code-reviews', requireActiveMember, (req: AuthedRequest, res) => {
     return;
   }
 
-  const id = uid();
-  db.prepare(`
-    INSERT INTO code_reviews (id, author_id, project_id, title, repository_url, pull_request_url, code_references, description, feedback_areas)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    req.authUser!.id,
-    d.projectId || null,
-    d.title.trim(),
-    repoUrl,
-    sanitizeUrl(d.pullRequestUrl),
-    d.codeReferences.trim(),
-    d.description.trim(),
-    d.feedbackAreas.trim(),
-  );
-
-  res.status(201).json({ id });
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: created, error } = await adminSb
+    .from('code_reviews')
+    .insert({
+      author_id: req.authUser!.id,
+      project_id: d.projectId || null,
+      title: d.title.trim(),
+      repository_url: repoUrl,
+      pull_request_url: sanitizeUrl(d.pullRequestUrl),
+      code_references: d.codeReferences.trim(),
+      description: d.description.trim(),
+      feedback_areas: d.feedbackAreas.trim(),
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to create code review request.' });
+    return;
+  }
+  res.status(201).json({ id: created.id });
 });
 
-router.get('/code-reviews/:id', requireActiveMember, (req, res) => {
-  const review = db
-    .prepare(
-      `SELECT cr.*, pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar,
-              p.title as project_title, p.slug as project_slug
-       FROM code_reviews cr
-       JOIN profiles pr ON pr.user_id = cr.author_id
-       LEFT JOIN projects p ON p.id = cr.project_id
-       WHERE cr.id = ?`,
-    )
-    .get(req.params.id);
+router.get('/code-reviews/:id', requireActiveMember, async (req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: review, error } = await adminSb
+    .from('code_reviews')
+    .select('*')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (error) {
+    res.status(500).json({ error: 'Unable to load code review request.' });
+    return;
+  }
   if (!review) {
     res.status(404).json({ error: 'Code review request not found.' });
     return;
   }
-  const comments = db
-    .prepare(
-      `SELECT crc.*, pr.username as author_username, pr.display_name as author_name, pr.avatar_url as author_avatar
-       FROM code_review_comments crc
-       JOIN profiles pr ON pr.user_id = crc.author_id
-       WHERE crc.review_id = ?
-       ORDER BY crc.created_at ASC`,
-    )
-    .all(req.params.id);
-
-  res.json({ review, comments });
+  const [commentsRes, profilesRes, projRes] = await Promise.all([
+    adminSb
+      .from('code_review_comments')
+      .select('*')
+      .eq('review_id', review.id)
+      .order('created_at', { ascending: true }),
+    adminSb.from('profiles').select('user_id, username, display_name, full_name, avatar_url'),
+    review.project_id
+      ? adminSb.from('projects').select('title, slug').eq('id', review.project_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+  const profMap = new Map((profilesRes.data || []).map((p) => [String(p.user_id), p]));
+  const author = profMap.get(String(review.author_id));
+  res.json({
+    review: {
+      ...review,
+      author_username: author?.username || 'member',
+      author_name: author?.display_name || author?.full_name || 'Member',
+      author_avatar: author?.avatar_url || null,
+      project_title: projRes.data?.title || null,
+      project_slug: projRes.data?.slug || null,
+    },
+    comments: (commentsRes.data || []).map((c) => {
+      const cp = profMap.get(String(c.author_id));
+      return {
+        ...c,
+        author_username: cp?.username || 'member',
+        author_name: cp?.display_name || cp?.full_name || 'Member',
+        author_avatar: cp?.avatar_url || null,
+      };
+    }),
+  });
 });
 
-router.post('/code-reviews/:id/comments', requireActiveMember, (req: AuthedRequest, res) => {
+router.post('/code-reviews/:id/comments', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const review = db.prepare('SELECT id, author_id, title, status FROM code_reviews WHERE id = ?').get(req.params.id) as
-    | { id: string; author_id: string; title: string; status: string }
-    | undefined;
-  if (!review) {
-    res.status(404).json({ error: 'Code review request not found.' });
-    return;
-  }
   const body = String(req.body?.body || '').trim();
   const lineReference = String(req.body?.lineReference || '').trim();
   if (body.length < 4) {
@@ -451,36 +644,64 @@ router.post('/code-reviews/:id/comments', requireActiveMember, (req: AuthedReque
     return;
   }
 
-  const commentId = uid();
-  db.prepare(`
-    INSERT INTO code_review_comments (id, review_id, author_id, body, line_reference)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(commentId, review.id, userId, body, lineReference);
-
-  if (review.status === 'open') {
-    db.prepare(`UPDATE code_reviews SET status = 'in_review', updated_at = datetime('now') WHERE id = ?`).run(review.id);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: review } = await adminSb
+    .from('code_reviews')
+    .select('id, author_id, title, status')
+    .eq('id', req.params.id)
+    .maybeSingle();
+  if (!review) {
+    res.status(404).json({ error: 'Code review request not found.' });
+    return;
   }
-
+  const { data: created, error } = await adminSb
+    .from('code_review_comments')
+    .insert({
+      review_id: review.id,
+      author_id: userId,
+      body,
+      line_reference: lineReference,
+    })
+    .select('id')
+    .single();
+  if (error || !created) {
+    res.status(500).json({ error: error?.message || 'Unable to post feedback.' });
+    return;
+  }
+  if (review.status === 'open') {
+    await adminSb
+      .from('code_reviews')
+      .update({ status: 'in_review', updated_at: new Date().toISOString() })
+      .eq('id', review.id);
+  }
   if (review.author_id !== userId) {
-    const notifId = createNotification({
-      userId: review.author_id,
+    await notifyUser({
+      userId: String(review.author_id),
       type: 'code_review_feedback',
       title: `Code review feedback on "${review.title}"`,
       body: body.slice(0, 120),
       linkUrl: `/app/code-reviews`,
-      dedupeKey: `cr_comment:${commentId}`,
+      dedupeKey: `cr_comment:${created.id}`,
     });
-    if (notifId) broadcastToUser(review.author_id, 'notification:new', { id: notifId });
   }
-
-  res.status(201).json({ id: commentId });
+  res.status(201).json({ id: created.id });
 });
 
-router.patch('/code-reviews/:id/status', requireActiveMember, (req: AuthedRequest, res) => {
+router.patch('/code-reviews/:id/status', requireActiveMember, async (req: AuthedRequest, res) => {
   const userId = req.authUser!.id;
-  const review = db.prepare('SELECT author_id FROM code_reviews WHERE id = ?').get(req.params.id) as
-    | { author_id: string }
-    | undefined;
+  const status = String(req.body?.status || '');
+  if (!['open', 'in_review', 'resolved'].includes(status)) {
+    res.status(400).json({ error: 'Invalid status.' });
+    return;
+  }
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  const { data: review } = await adminSb
+    .from('code_reviews')
+    .select('author_id')
+    .eq('id', req.params.id)
+    .maybeSingle();
   if (!review) {
     res.status(404).json({ error: 'Review not found.' });
     return;
@@ -489,106 +710,155 @@ router.patch('/code-reviews/:id/status', requireActiveMember, (req: AuthedReques
     res.status(403).json({ error: 'Only the author can update resolution status.' });
     return;
   }
-  const status = String(req.body?.status || '');
-  if (!['open', 'in_review', 'resolved'].includes(status)) {
-    res.status(400).json({ error: 'Invalid status.' });
-    return;
-  }
-  db.prepare(`UPDATE code_reviews SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, req.params.id);
+  await adminSb
+    .from('code_reviews')
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq('id', req.params.id);
   res.json({ status });
 });
 
+
 // ==================== PUBLIC & MEMBER PROJECT SHOWCASE ====================
 // Public Showcase (NO private member profiles, emails, or personal contacts exposed!)
-router.get('/public/showcase', (req, res) => {
+router.get('/public/showcase', async (req, res) => {
   const category = String(req.query.category || '').trim();
-  let where = `se.status = 'approved'`;
-  const params: string[] = [];
-  if (category) {
-    where += ' AND se.category = ?';
-    params.push(category);
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    let query = adminSb
+      .from('showcase_entries')
+      .select(
+        'id, slug, title, description, problem_solved, category, tech_stack, images, github_url, live_url, completion_date, is_featured, created_at',
+      )
+      .eq('status', 'approved')
+      .order('is_featured', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    if (category) {
+      query = query.eq('category', category);
+    }
+
+    const { data: rows, error } = await query;
+    if (error) {
+      console.error('[DEVBUILD Public Showcase] Supabase query failed:', error.message);
+      res.status(500).json({ error: 'Unable to load public showcase right now.' });
+      return;
+    }
+
+    const ids = (rows || []).map((r) => String(r.id));
+    const contribByEntry = new Map<string, Array<{ display_name: string; contribution_role: string }>>();
+    if (ids.length > 0) {
+      const { data: contribs, error: contribErr } = await adminSb
+        .from('showcase_contributors')
+        .select('showcase_id, display_name, contribution_role, approved_public')
+        .in('showcase_id', ids)
+        .eq('approved_public', true);
+      if (contribErr) {
+        console.error('[DEVBUILD Public Showcase] Contributors query failed:', contribErr.message);
+      }
+      for (const c of contribs || []) {
+        const key = String(c.showcase_id);
+        const list = contribByEntry.get(key) || [];
+        list.push({
+          display_name: String(c.display_name),
+          contribution_role: String(c.contribution_role),
+        });
+        contribByEntry.set(key, list);
+      }
+    }
+
+    const entries = (rows || []).map((r) => ({
+      id: String(r.id),
+      slug: String(r.slug),
+      title: String(r.title),
+      description: String(r.description),
+      problemSolved: String(r.problem_solved),
+      category: String(r.category),
+      techStack: toStringArray(r.tech_stack),
+      images: toStringArray(r.images),
+      githubUrl: String(r.github_url || ''),
+      liveUrl: String(r.live_url || ''),
+      completionDate: String(r.completion_date || ''),
+      isFeatured: Boolean(r.is_featured),
+      contributors: contribByEntry.get(String(r.id)) || [],
+      createdAt: String(r.created_at),
+    }));
+
+    res.json({ entries });
+  } catch (err) {
+    console.error('[DEVBUILD Public Showcase] Unexpected error:', err instanceof Error ? err.message : err);
+    res.status(500).json({ error: 'Unable to load public showcase right now.' });
   }
-
-  const rows = db
-    .prepare(
-      `SELECT se.id, se.slug, se.title, se.description, se.problem_solved, se.category,
-              se.tech_stack, se.images, se.github_url, se.live_url, se.completion_date, se.is_featured, se.created_at
-       FROM showcase_entries se
-       WHERE ${where}
-       ORDER BY se.is_featured DESC, se.created_at DESC`,
-    )
-    .all(...params) as Array<Record<string, unknown>>;
-
-  // Only explicitly approved contributor display_name and role (zero profile IDs/usernames/emails)
-  const contribStmt = db.prepare(
-    'SELECT display_name, contribution_role FROM showcase_contributors WHERE showcase_id = ?',
-  );
-
-  const entries = rows.map((r) => ({
-    id: String(r.id),
-    slug: String(r.slug),
-    title: String(r.title),
-    description: String(r.description),
-    problemSolved: String(r.problem_solved),
-    category: String(r.category),
-    techStack: safeJsonArray(r.tech_stack as string),
-    images: safeJsonArray(r.images as string),
-    githubUrl: String(r.github_url || ''),
-    liveUrl: String(r.live_url || ''),
-    completionDate: String(r.completion_date || ''),
-    isFeatured: Boolean(r.is_featured),
-    contributors: contribStmt.all(String(r.id)),
-    createdAt: String(r.created_at),
-  }));
-
-  res.json({ entries });
 });
 
-router.get('/public/showcase/:slug', (req, res) => {
-  const row = db
-    .prepare(
-      `SELECT se.id, se.slug, se.title, se.description, se.problem_solved, se.category,
-              se.tech_stack, se.images, se.github_url, se.live_url, se.completion_date, se.is_featured, se.created_at
-       FROM showcase_entries se
-       WHERE se.slug = ? AND se.status = 'approved'`,
-    )
-    .get(req.params.slug) as Record<string, unknown> | undefined;
+router.get('/public/showcase/:slug', async (req, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    const { data: row, error } = await adminSb
+      .from('showcase_entries')
+      .select(
+        'id, slug, title, description, problem_solved, category, tech_stack, images, github_url, live_url, completion_date, is_featured, created_at',
+      )
+      .eq('slug', req.params.slug)
+      .eq('status', 'approved')
+      .maybeSingle();
 
-  if (!row) {
-    res.status(404).json({ error: 'Showcase entry not found.' });
-    return;
+    if (error) {
+      res.status(500).json({ error: 'Unable to load showcase entry.' });
+      return;
+    }
+    if (!row) {
+      res.status(404).json({ error: 'Showcase entry not found.' });
+      return;
+    }
+    const { data: contributors } = await adminSb
+      .from('showcase_contributors')
+      .select('display_name, contribution_role')
+      .eq('showcase_id', row.id)
+      .eq('approved_public', true);
+
+    res.json({
+      entry: {
+        id: String(row.id),
+        slug: String(row.slug),
+        title: String(row.title),
+        description: String(row.description),
+        problemSolved: String(row.problem_solved),
+        category: String(row.category),
+        techStack: toStringArray(row.tech_stack),
+        images: toStringArray(row.images),
+        githubUrl: String(row.github_url || ''),
+        liveUrl: String(row.live_url || ''),
+        completionDate: String(row.completion_date || ''),
+        isFeatured: Boolean(row.is_featured),
+        contributors: contributors || [],
+        createdAt: String(row.created_at),
+      },
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to load showcase entry.' });
   }
-
-  const contributors = db
-    .prepare('SELECT display_name, contribution_role FROM showcase_contributors WHERE showcase_id = ?')
-    .all(String(row.id));
-
-  res.json({
-    entry: {
-      id: String(row.id),
-      slug: String(row.slug),
-      title: String(row.title),
-      description: String(row.description),
-      problemSolved: String(row.problem_solved),
-      category: String(row.category),
-      techStack: safeJsonArray(row.tech_stack as string),
-      images: safeJsonArray(row.images as string),
-      githubUrl: String(row.github_url || ''),
-      liveUrl: String(row.live_url || ''),
-      completionDate: String(row.completion_date || ''),
-      isFeatured: Boolean(row.is_featured),
-      contributors,
-      createdAt: String(row.created_at),
-    },
-  });
 });
 
 // Member Showcase Submissions
-router.get('/showcase/my-submissions', requireActiveMember, (req: AuthedRequest, res) => {
-  const rows = db
-    .prepare('SELECT * FROM showcase_entries WHERE submitted_by = ? ORDER BY created_at DESC')
-    .all(req.authUser!.id);
-  res.json({ submissions: rows });
+router.get('/showcase/my-submissions', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+  try {
+    const { data, error } = await adminSb
+      .from('showcase_entries')
+      .select('*')
+      .eq('submitted_by', req.authUser!.id)
+      .order('created_at', { ascending: false });
+    if (error) {
+      res.status(500).json({ error: 'Unable to load showcase submissions.' });
+      return;
+    }
+    res.json({ submissions: data || [] });
+  } catch {
+    res.status(500).json({ error: 'Unable to load showcase submissions.' });
+  }
 });
 
 const submitShowcaseSchema = z.object({
@@ -612,11 +882,16 @@ const submitShowcaseSchema = z.object({
     .min(1),
 });
 
-router.post('/showcase', requireActiveMember, (req: AuthedRequest, res) => {
-  const flag = db.prepare(`SELECT enabled FROM feature_flags WHERE key = 'showcase_submissions'`).get() as
-    | { enabled: number }
-    | undefined;
-  if (flag && flag.enabled === 0) {
+router.post('/showcase', requireActiveMember, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const { data: flagRow } = await adminSb
+    .from('feature_flags')
+    .select('enabled')
+    .eq('key', 'showcase_submissions')
+    .maybeSingle();
+  if (flagRow && flagRow.enabled === false) {
     res.status(403).json({ error: 'Showcase submissions are currently paused.' });
     return;
   }
@@ -630,41 +905,52 @@ router.post('/showcase', requireActiveMember, (req: AuthedRequest, res) => {
   const baseSlug = slugify(d.title) || 'showcase';
   let slug = baseSlug;
   let i = 1;
-  while (db.prepare('SELECT 1 FROM showcase_entries WHERE slug = ?').get(slug)) {
+
+  while (true) {
+    const { data: existing } = await adminSb
+      .from('showcase_entries')
+      .select('id')
+      .eq('slug', slug)
+      .maybeSingle();
+    if (!existing) break;
     slug = `${baseSlug}-${i++}`;
   }
 
-  const id = uid();
-  db.prepare(`
-    INSERT INTO showcase_entries (
-      id, slug, project_id, submitted_by, title, description, problem_solved, category,
-      tech_stack, images, github_url, live_url, completion_date, status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-  `).run(
-    id,
-    slug,
-    d.projectId || null,
-    req.authUser!.id,
-    d.title.trim(),
-    d.description.trim(),
-    d.problemSolved.trim(),
-    d.category,
-    JSON.stringify(d.techStack),
-    JSON.stringify(d.images),
-    sanitizeUrl(d.githubUrl),
-    sanitizeUrl(d.liveUrl),
-    d.completionDate.trim(),
-  );
+  const { data: created, error: insertErr } = await adminSb
+    .from('showcase_entries')
+    .insert({
+      slug,
+      project_id: d.projectId || null,
+      submitted_by: req.authUser!.id,
+      title: d.title.trim(),
+      description: d.description.trim(),
+      problem_solved: d.problemSolved.trim(),
+      category: d.category,
+      tech_stack: d.techStack,
+      images: d.images,
+      github_url: sanitizeUrl(d.githubUrl),
+      live_url: sanitizeUrl(d.liveUrl),
+      completion_date: d.completionDate.trim(),
+      status: 'pending',
+    })
+    .select('id, slug, status')
+    .single();
 
-  const insContrib = db.prepare(`
-    INSERT INTO showcase_contributors (id, showcase_id, display_name, contribution_role)
-    VALUES (?, ?, ?, ?)
-  `);
-  for (const c of d.contributors) {
-    insContrib.run(uid(), id, c.displayName.trim(), c.contributionRole.trim());
+  if (insertErr || !created) {
+    res.status(500).json({ error: `Unable to submit showcase entry: ${insertErr?.message || 'Database error.'}` });
+    return;
   }
 
-  res.status(201).json({ id, slug, status: 'pending' });
+  await adminSb.from('showcase_contributors').insert(
+    d.contributors.map((c) => ({
+      showcase_id: created.id,
+      display_name: c.displayName.trim(),
+      contribution_role: c.contributionRole.trim(),
+      approved_public: true,
+    })),
+  );
+
+  res.status(201).json({ id: created.id, slug: created.slug, status: created.status });
 });
 
 export default router;
