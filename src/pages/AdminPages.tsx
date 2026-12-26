@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import QRCode from 'qrcode';
 import {
   CheckCircle2,
   Download,
@@ -424,6 +425,7 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
   const { user, signOut } = useAuth();
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const submit = async (event: React.FormEvent) => {
@@ -433,7 +435,7 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
     try {
       await apiFetch<{ verified: boolean }>('/api/admin/super-mfa/challenge', {
         method: 'POST',
-        body: JSON.stringify({ code: code.trim() }),
+        body: JSON.stringify({ code: code.trim(), clientTimeMs: Date.now() }),
       });
       setCode('');
       onVerified();
@@ -444,13 +446,17 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
     }
   };
 
+  const resetSql = user?.id
+    ? `DELETE FROM public.super_admin_mfa_recovery_codes WHERE user_id = '${user.id}';\nDELETE FROM public.super_admin_mfa WHERE user_id = '${user.id}';`
+    : `-- Replace <YOUR_USER_ID> with your Supabase Auth UUID\nDELETE FROM public.super_admin_mfa_recovery_codes WHERE user_id = '<YOUR_USER_ID>';\nDELETE FROM public.super_admin_mfa WHERE user_id = '<YOUR_USER_ID>';`;
+
   return (
     <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
       <Card className="mx-auto max-w-md space-y-4 p-6 sm:p-8">
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin 2FA</p>
         <h1 className="text-2xl font-bold text-[#111318]">Verify your authenticator code</h1>
         <p className="text-sm text-[#697386]">
-          Signed in as <strong>{user?.email}</strong>. Enter the 6-digit code from your authenticator app or a 16-character one-time recovery code to unlock the Super Admin Dashboard.
+          Two-factor authentication is already enabled for <strong>{user?.email}</strong>. Enter the 6-digit code from your <strong>DEVBUILD</strong> authenticator entry or a 16-character one-time recovery code.
         </p>
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
         <form onSubmit={submit} className="space-y-4">
@@ -462,7 +468,7 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
               id="super-admin-challenge-code"
               autoComplete="one-time-code"
               placeholder="6-digit code or 16-char recovery code"
-              maxLength={16}
+              maxLength={20}
               required
               autoFocus
               value={code}
@@ -478,6 +484,25 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
             {busy ? 'Verifying…' : 'Verify and open dashboard'}
           </button>
         </form>
+        <div className="border-t border-[#E5E7EB] pt-3 space-y-2">
+          <button
+            type="button"
+            onClick={() => setShowHelp((prev) => !prev)}
+            className="w-full text-center text-xs font-semibold text-[#1877F2] hover:underline"
+          >
+            {showHelp ? 'Hide QR code re-enrollment instructions' : 'No QR code shown? Lost access to your authenticator app?'}
+          </button>
+          {showHelp && (
+            <div className="rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3 text-xs text-[#4B5563] space-y-2">
+              <p>
+                A QR code is only shown during first-time setup or after resetting 2FA. If you do not have your authenticator entry or a 16-character recovery code, run this in your <strong>Supabase Dashboard → SQL Editor</strong> and then refresh this page to scan a fresh QR code:
+              </p>
+              <pre className="overflow-x-auto rounded border border-[#E5E7EB] bg-white p-2 font-mono text-[11px] text-[#111318] whitespace-pre-wrap break-all">
+                {resetSql}
+              </pre>
+            </div>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => void signOut()}
@@ -492,6 +517,34 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
 
 function formatTotpSecret(secret: string): string {
   return secret.replace(/(.{4})/g, '$1 ').trim();
+}
+
+function SuperAdminMfaQrCanvas({ otpauthUrl, fallbackDataUrl }: { otpauthUrl: string; fallbackDataUrl?: string }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasReady, setCanvasReady] = useState(false);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !otpauthUrl) return;
+    setCanvasReady(false);
+    void QRCode.toCanvas(canvas, otpauthUrl, {
+      width: 220,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#111318', light: '#FFFFFF' },
+    })
+      .then(() => setCanvasReady(true))
+      .catch(() => setCanvasReady(false));
+  }, [otpauthUrl]);
+
+  return (
+    <div className="rounded-lg border border-[#E5E7EB] bg-white p-2 inline-flex items-center justify-center min-h-[236px] min-w-[236px]">
+      <canvas ref={canvasRef} width={220} height={220} className={canvasReady ? 'block' : 'hidden'} aria-label="Super Admin authenticator QR code" />
+      {!canvasReady && fallbackDataUrl ? (
+        <img src={fallbackDataUrl} alt="Super Admin authenticator QR code" width={220} height={220} className="h-[220px] w-[220px]" />
+      ) : null}
+    </div>
+  );
 }
 
 function SuperAdminMfaSetup({
@@ -633,15 +686,7 @@ function SuperAdminMfaSetup({
         {setup ? (
           <>
             <div className="flex flex-col items-center gap-3 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-4">
-              {setup.qrCodeDataUrl ? (
-                <img
-                  src={setup.qrCodeDataUrl}
-                  alt="Super Admin authenticator QR code"
-                  width={220}
-                  height={220}
-                  className="h-[220px] w-[220px] rounded-lg border border-[#E5E7EB] bg-white p-2"
-                />
-              ) : null}
+              <SuperAdminMfaQrCanvas otpauthUrl={setup.otpauthUrl} fallbackDataUrl={setup.qrCodeDataUrl} />
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <a href={setup.otpauthUrl} className="inline-flex rounded-lg bg-[#111318] px-3.5 py-2 text-xs font-semibold text-white">Open authenticator app</a>
                 <button
@@ -692,7 +737,15 @@ function SuperAdminMfaSetup({
               </p>
             )}
           </>
-        ) : !error ? <LoadingSkeleton rows={2} /> : null}
+        ) : error ? (
+          <button
+            type="button"
+            onClick={() => void fetchSetup(false)}
+            className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#242A35]"
+          >
+            Retry two-factor setup
+          </button>
+        ) : <LoadingSkeleton rows={2} />}
       </Card>
     </div>
   );

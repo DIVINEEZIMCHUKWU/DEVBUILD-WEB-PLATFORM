@@ -81,9 +81,13 @@ const requireAdmin = requireMfaEnrolled(['admin', 'super_admin']);
 const requireSuperAdmin = requireMfaEnrolled(['super_admin']);
 
 const superAdminLoginAttempts = new Map<string, { count: number; firstAttemptAt: number }>();
-const superAdminMfaSetupAttempts = new Map<string, { count: number; firstAttemptAt: number }>();
+const superAdminMfaAttempts = new Map<string, { count: number; firstAttemptAt: number; lastAttemptAt: number }>();
 const SUPER_ADMIN_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const SUPER_ADMIN_LOGIN_MAX_ATTEMPTS = 5;
+const SUPER_ADMIN_MFA_SETUP_WINDOW_MS = 2 * 60 * 1000;
+const SUPER_ADMIN_MFA_SETUP_MAX_ATTEMPTS = 8;
+const SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
+const SUPER_ADMIN_MFA_CHALLENGE_MAX_ATTEMPTS = 5;
 
 function failSuperAdminLogin(res: Response, ip: string): void {
   const now = Date.now();
@@ -95,9 +99,19 @@ function failSuperAdminLogin(res: Response, ip: string): void {
   res.status(401).json({ error: 'Super-admin email or password is incorrect.' });
 }
 
-async function isMfaRateLimited(key: string): Promise<boolean> {
+interface MfaRateLimitResult {
+  limited: boolean;
+  retryAfterSeconds: number;
+}
+
+async function checkMfaRateLimit(
+  key: string,
+  bucket: 'mfa_setup_rate_limit' | 'mfa_challenge_rate_limit',
+  windowMs: number,
+  maxAttempts: number,
+): Promise<MfaRateLimitResult> {
   const now = Date.now();
-  const windowStartIso = new Date(now - SUPER_ADMIN_LOGIN_WINDOW_MS).toISOString();
+  const windowStartIso = new Date(now - windowMs).toISOString();
   const adminSb = createSupabaseServerAdminClient();
   if (adminSb) {
     try {
@@ -106,16 +120,16 @@ async function isMfaRateLimited(key: string): Promise<boolean> {
           .from('audit_logs')
           .select('created_at')
           .eq('action', 'SUPER_ADMIN_MFA_FAILED')
-          .eq('target_type', 'mfa_rate_limit')
+          .eq('target_type', bucket)
           .eq('target_id', key)
           .gte('created_at', windowStartIso)
           .order('created_at', { ascending: false })
-          .limit(SUPER_ADMIN_LOGIN_MAX_ATTEMPTS + 1),
+          .limit(maxAttempts + 1),
         adminSb
           .from('audit_logs')
           .select('created_at')
           .eq('action', 'SUPER_ADMIN_MFA_RESET')
-          .eq('target_type', 'mfa_rate_limit')
+          .eq('target_type', bucket)
           .eq('target_id', key)
           .gte('created_at', windowStartIso)
           .order('created_at', { ascending: false })
@@ -123,42 +137,69 @@ async function isMfaRateLimited(key: string): Promise<boolean> {
       ]);
       if (!failRes.error && !okRes.error) {
         const resetAt = okRes.data?.[0]?.created_at ? new Date(String(okRes.data[0].created_at)).getTime() : 0;
-        const recentFails = (failRes.data || []).filter((r) => new Date(String(r.created_at)).getTime() > resetAt);
-        return recentFails.length >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS;
+        const recentFails = (failRes.data || [])
+          .map((r) => new Date(String(r.created_at)).getTime())
+          .filter((t) => t > resetAt)
+          .sort((a, b) => a - b);
+        if (recentFails.length >= maxAttempts) {
+          const oldest = recentFails[recentFails.length - maxAttempts];
+          const remainingMs = Math.max(1000, windowMs - (now - oldest));
+          return { limited: true, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+        }
+        return { limited: false, retryAfterSeconds: 0 };
       }
     } catch {
       // fall through to in-memory limiter
     }
   }
-  const previous = superAdminMfaSetupAttempts.get(key);
-  return Boolean(
-    previous && now - previous.firstAttemptAt <= SUPER_ADMIN_LOGIN_WINDOW_MS && previous.count >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS,
-  );
+  const mapKey = `${bucket}:${key}`;
+  const previous = superAdminMfaAttempts.get(mapKey);
+  if (previous && now - previous.firstAttemptAt <= windowMs && previous.count >= maxAttempts) {
+    const remainingMs = Math.max(1000, windowMs - (now - previous.firstAttemptAt));
+    return { limited: true, retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+  }
+  return { limited: false, retryAfterSeconds: 0 };
 }
 
-async function registerMfaSetupFailure(key: string, actorId: string | null = null): Promise<number> {
+function formatRetryWait(seconds: number): string {
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const mins = Math.ceil(seconds / 60);
+  return `${mins} minute${mins === 1 ? '' : 's'}`;
+}
+
+async function registerMfaFailure(
+  key: string,
+  bucket: 'mfa_setup_rate_limit' | 'mfa_challenge_rate_limit',
+  windowMs: number,
+  actorId: string | null = null,
+): Promise<number> {
   const now = Date.now();
-  const previous = superAdminMfaSetupAttempts.get(key);
-  const current = !previous || now - previous.firstAttemptAt > SUPER_ADMIN_LOGIN_WINDOW_MS
-    ? { count: 1, firstAttemptAt: now }
-    : { count: previous.count + 1, firstAttemptAt: previous.firstAttemptAt };
-  superAdminMfaSetupAttempts.set(key, current);
+  const mapKey = `${bucket}:${key}`;
+  const previous = superAdminMfaAttempts.get(mapKey);
+  const current = !previous || now - previous.firstAttemptAt > windowMs
+    ? { count: 1, firstAttemptAt: now, lastAttemptAt: now }
+    : { count: previous.count + 1, firstAttemptAt: previous.firstAttemptAt, lastAttemptAt: now };
+  superAdminMfaAttempts.set(mapKey, current);
   await writeSupabaseAuditLog(
     actorId && UUID_RE.test(actorId) ? actorId : null,
     'SUPER_ADMIN_MFA_FAILED',
-    'mfa_rate_limit',
+    bucket,
     key,
     {},
   );
   return current.count;
 }
 
-async function clearMfaFailures(key: string, actorId: string | null = null): Promise<void> {
-  superAdminMfaSetupAttempts.delete(key);
+async function clearMfaFailures(
+  key: string,
+  bucket: 'mfa_setup_rate_limit' | 'mfa_challenge_rate_limit',
+  actorId: string | null = null,
+): Promise<void> {
+  superAdminMfaAttempts.delete(`${bucket}:${key}`);
   await writeSupabaseAuditLog(
     actorId && UUID_RE.test(actorId) ? actorId : null,
     'SUPER_ADMIN_MFA_RESET',
-    'mfa_rate_limit',
+    bucket,
     key,
     {},
   );
@@ -303,12 +344,18 @@ router.post('/super-login', async (req: AuthedRequest, res) => {
   const ip = req.ip || 'unknown';
   const now = Date.now();
   const previous = superAdminLoginAttempts.get(ip);
-  const mfaBlocked = await isMfaRateLimited(ip);
+  const mfaRate = await checkMfaRateLimit(
+    ip,
+    'mfa_challenge_rate_limit',
+    SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS,
+    SUPER_ADMIN_MFA_CHALLENGE_MAX_ATTEMPTS,
+  );
   if (
     (previous && now - previous.firstAttemptAt <= SUPER_ADMIN_LOGIN_WINDOW_MS && previous.count >= SUPER_ADMIN_LOGIN_MAX_ATTEMPTS) ||
-    mfaBlocked
+    mfaRate.limited
   ) {
-    res.status(429).json({ error: 'Too many super-admin login attempts. Try again in 15 minutes.' });
+    const waitText = mfaRate.limited ? formatRetryWait(mfaRate.retryAfterSeconds) : '15 minutes';
+    res.status(429).json({ error: `Too many super-admin login attempts. Please wait ${waitText} and try again.` });
     return;
   }
 
@@ -351,7 +398,7 @@ router.post('/super-login', async (req: AuthedRequest, res) => {
       ? await verifyAndRecordTotp(userId, parsed.data.otp)
       : /^[a-f0-9]{16}$/i.test(parsed.data.otp) && (await consumeMfaRecoveryCode(userId, parsed.data.otp));
     if (!validOtp) {
-      await registerMfaSetupFailure(ip, userId);
+      await registerMfaFailure(ip, 'mfa_challenge_rate_limit', SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS, userId);
       res.status(401).json({
         error: 'Authenticator code is invalid, expired, or already used. Wait for a fresh code and try again.',
         code: 'MFA_INVALID',
@@ -362,7 +409,7 @@ router.post('/super-login', async (req: AuthedRequest, res) => {
   }
 
   superAdminLoginAttempts.delete(ip);
-  await clearMfaFailures(ip, userId);
+  await clearMfaFailures(ip, 'mfa_challenge_rate_limit', userId);
   setSupabaseSessionCookie(res, data.session.access_token, req);
 
   const user = await getHydratedUser(userId, {
@@ -498,8 +545,18 @@ router.get('/super-mfa/status', requireMfaSetupRole, async (req: AuthedRequest, 
 
 router.post('/super-mfa/challenge', requireMfaSetupRole, async (req: AuthedRequest, res) => {
   const ip = `${req.authUser!.id}:${req.ip || 'unknown'}`;
-  if (await isMfaRateLimited(ip)) {
-    res.status(429).json({ error: 'Too many authenticator attempts. Try again in 15 minutes.' });
+  const rate = await checkMfaRateLimit(
+    ip,
+    'mfa_challenge_rate_limit',
+    SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS,
+    SUPER_ADMIN_MFA_CHALLENGE_MAX_ATTEMPTS,
+  );
+  if (rate.limited) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many authenticator attempts. Please wait ${formatRetryWait(rate.retryAfterSeconds)} and try again.`,
+      retryAfterSeconds: rate.retryAfterSeconds,
+    });
     return;
   }
 
@@ -507,7 +564,7 @@ router.post('/super-mfa/challenge', requireMfaSetupRole, async (req: AuthedReque
   const isTotp = /^\d{6}$/.test(code);
   const isRecovery = /^[a-f0-9]{16}$/i.test(code);
   if (!isTotp && !isRecovery) {
-    await registerMfaSetupFailure(ip, req.authUser!.id);
+    await registerMfaFailure(ip, 'mfa_challenge_rate_limit', SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS, req.authUser!.id);
     res.status(400).json({ error: 'Enter a valid 6-digit authenticator code or 16-character recovery code.' });
     return;
   }
@@ -524,15 +581,32 @@ router.post('/super-mfa/challenge', requireMfaSetupRole, async (req: AuthedReque
     return;
   }
 
+  const serverNow = Date.now();
   const valid = isTotp
     ? await verifyAndRecordTotp(req.authUser!.id, code)
     : await consumeMfaRecoveryCode(req.authUser!.id, code);
 
   if (!valid) {
-    await registerMfaSetupFailure(ip, req.authUser!.id);
+    await registerMfaFailure(ip, 'mfa_challenge_rate_limit', SUPER_ADMIN_MFA_CHALLENGE_WINDOW_MS, req.authUser!.id);
+    const rawClientMs = typeof req.body?.clientTimeMs === 'number' ? req.body.clientTimeMs : NaN;
+    const clockDiffSeconds = Number.isFinite(rawClientMs) ? Math.round((rawClientMs - serverNow) / 1000) : null;
+    let message = 'Authenticator code did not match, expired, or was already used. Enter a fresh 6-digit code or a 16-character recovery code.';
+    if (isTotp && clockDiffSeconds !== null && Math.abs(clockDiffSeconds) > 60) {
+      const abs = Math.abs(clockDiffSeconds);
+      const dir = clockDiffSeconds > 0 ? 'ahead of' : 'behind';
+      const amount =
+        abs >= 86400
+          ? `${Math.round(abs / 86400)} day(s)`
+          : abs >= 3600
+            ? `${Math.round(abs / 3600)} hour(s)`
+            : `${Math.round(abs / 60)} minute(s)`;
+      message = `Your device clock is about ${amount} ${dir} the server clock. Turn on automatic Date & Time and enter a fresh code.`;
+    }
     res.status(401).json({
-      error: 'Authenticator code is invalid, expired, or already used. Enter a fresh code and try again.',
+      error: message,
       code: 'MFA_INVALID',
+      serverTimeMs: serverNow,
+      clockDiffSeconds,
     });
     return;
   }
@@ -543,7 +617,7 @@ router.post('/super-mfa/challenge', requireMfaSetupRole, async (req: AuthedReque
     return;
   }
 
-  await clearMfaFailures(ip, req.authUser!.id);
+  await clearMfaFailures(ip, 'mfa_challenge_rate_limit', req.authUser!.id);
   await writeSupabaseAuditLog(
     req.authUser!.id,
     isTotp ? 'SUPER_ADMIN_MFA_VERIFIED' : 'SUPER_ADMIN_MFA_RECOVERY_USED',
@@ -653,13 +727,23 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
   if (!adminSb) return;
 
   const ip = `${req.authUser!.id}:${req.ip || 'unknown'}`;
-  if (await isMfaRateLimited(ip)) {
-    res.status(429).json({ error: 'Too many authenticator attempts. Try again in 15 minutes.' });
+  const rate = await checkMfaRateLimit(
+    ip,
+    'mfa_setup_rate_limit',
+    SUPER_ADMIN_MFA_SETUP_WINDOW_MS,
+    SUPER_ADMIN_MFA_SETUP_MAX_ATTEMPTS,
+  );
+  if (rate.limited) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: `Too many setup attempts. Please wait ${formatRetryWait(rate.retryAfterSeconds)} and try again.`,
+      retryAfterSeconds: rate.retryAfterSeconds,
+    });
     return;
   }
   const code = String(req.body?.code || '').trim().replace(/\s+/g, '');
   if (!/^\d{6}$/.test(code)) {
-    await registerMfaSetupFailure(ip, req.authUser!.id);
+    await registerMfaFailure(ip, 'mfa_setup_rate_limit', SUPER_ADMIN_MFA_SETUP_WINDOW_MS, req.authUser!.id);
     res.status(400).json({ error: 'Enter the current six-digit authenticator code.' });
     return;
   }
@@ -689,7 +773,7 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
     const serverNow = Date.now();
     const step = getTotpStep(code, decryptTotpSecret(row), null);
     if (step === null) {
-      await registerMfaSetupFailure(ip, req.authUser!.id);
+      await registerMfaFailure(ip, 'mfa_setup_rate_limit', SUPER_ADMIN_MFA_SETUP_WINDOW_MS, req.authUser!.id);
       const rawClientMs = typeof req.body?.clientTimeMs === 'number' ? req.body.clientTimeMs : NaN;
       const clockDiffSeconds = Number.isFinite(rawClientMs) ? Math.round((rawClientMs - serverNow) / 1000) : null;
       let message =
@@ -730,7 +814,7 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
     await writeSupabaseAuditLog(req.authUser!.id, 'SUPER_ADMIN_MFA_ENABLED', 'user', req.authUser!.id, {
       method: 'totp',
     });
-    await clearMfaFailures(ip, req.authUser!.id);
+    await clearMfaFailures(ip, 'mfa_setup_rate_limit', req.authUser!.id);
     const issued = issueSuperAdminMfaCookie(res, req.authUser!.id, req);
     if (!issued) {
       res.status(503).json({ error: 'Two-factor authentication was enabled, but TOKEN_ENCRYPTION_KEY is missing for issuing session cookies.' });
