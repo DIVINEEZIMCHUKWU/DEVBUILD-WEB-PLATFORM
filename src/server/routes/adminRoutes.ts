@@ -482,6 +482,7 @@ router.get('/super-mfa/status', requireMfaSetupRole, async (req: AuthedRequest, 
       verified,
       remainingRecoveryCodes,
       encryptionConfigured: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+      serverTimeMs: Date.now(),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
@@ -559,15 +560,14 @@ router.post('/super-mfa/lock', requireMfaSetupRole, (req: AuthedRequest, res) =>
 });
 
 async function buildTotpSetupPayload(email: string, secret: string) {
-  const accountLabel = encodeURIComponent(`DEVBUILD:${email}`);
-  const issuer = encodeURIComponent('DEVBUILD Super Admin');
-  const otpauthUrl = `otpauth://totp/${accountLabel}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+  const issuer = 'DEVBUILD';
+  const otpauthUrl = `otpauth://totp/${issuer}:${encodeURIComponent(email)}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
   const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl, {
     width: 220,
     margin: 2,
     errorCorrectionLevel: 'M',
   });
-  return { secret, otpauthUrl, qrCodeDataUrl };
+  return { secret, otpauthUrl, qrCodeDataUrl, serverTimeMs: Date.now() };
 }
 
 router.post('/super-mfa/setup', requireMfaSetupRole, async (req: AuthedRequest, res) => {
@@ -686,10 +686,30 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
   };
 
   try {
+    const serverNow = Date.now();
     const step = getTotpStep(code, decryptTotpSecret(row), null);
     if (step === null) {
       await registerMfaSetupFailure(ip, req.authUser!.id);
-      res.status(401).json({ error: 'That authenticator code did not match. Check that your device time is automatic and enter a fresh code.' });
+      const rawClientMs = typeof req.body?.clientTimeMs === 'number' ? req.body.clientTimeMs : NaN;
+      const clockDiffSeconds = Number.isFinite(rawClientMs) ? Math.round((rawClientMs - serverNow) / 1000) : null;
+      let message =
+        'That 6-digit code did not match this setup key. If you already added a DEVBUILD entry in your authenticator app before, delete the old entry, scan the QR code above again, and enter the fresh code.';
+      if (clockDiffSeconds !== null && Math.abs(clockDiffSeconds) > 60) {
+        const abs = Math.abs(clockDiffSeconds);
+        const dir = clockDiffSeconds > 0 ? 'ahead of' : 'behind';
+        const amount =
+          abs >= 86400
+            ? `${Math.round(abs / 86400)} day(s)`
+            : abs >= 3600
+              ? `${Math.round(abs / 3600)} hour(s)`
+              : `${Math.round(abs / 60)} minute(s)`;
+        message = `Your device clock is about ${amount} ${dir} the server clock. Turn on automatic Date & Time on both your computer and phone, then enter a fresh code.`;
+      }
+      res.status(401).json({
+        error: message,
+        serverTimeMs: serverNow,
+        clockDiffSeconds,
+      });
       return;
     }
     const recoveryCodes = Array.from({ length: 10 }, () => crypto.randomBytes(8).toString('hex'));

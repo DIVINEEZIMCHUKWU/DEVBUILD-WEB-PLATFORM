@@ -490,6 +490,10 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
   );
 }
 
+function formatTotpSecret(secret: string): string {
+  return secret.replace(/(.{4})/g, '$1 ').trim();
+}
+
 function SuperAdminMfaSetup({
   onComplete,
   encryptionConfigured,
@@ -497,10 +501,17 @@ function SuperAdminMfaSetup({
   onComplete: () => void;
   encryptionConfigured?: boolean;
 }) {
-  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string; qrCodeDataUrl?: string } | null>(null);
+  const [setup, setSetup] = useState<{
+    secret: string;
+    otpauthUrl: string;
+    qrCodeDataUrl?: string;
+    serverTimeMs?: number;
+  } | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [clockDiffSeconds, setClockDiffSeconds] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [complete, setComplete] = useState(false);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
@@ -508,13 +519,25 @@ function SuperAdminMfaSetup({
 
   const fetchSetup = useCallback(async (regenerate = false) => {
     setError(null);
-    if (regenerate) setRegenerating(true);
+    setCopied(false);
+    if (regenerate) {
+      setRegenerating(true);
+      setCode('');
+    }
     try {
-      const payload = await apiFetch<{ secret: string; otpauthUrl: string; qrCodeDataUrl?: string }>(
+      const payload = await apiFetch<{
+        secret: string;
+        otpauthUrl: string;
+        qrCodeDataUrl?: string;
+        serverTimeMs?: number;
+      }>(
         '/api/admin/super-mfa/setup',
         { method: 'POST', body: JSON.stringify({ regenerate }) },
       );
       setSetup(payload);
+      if (typeof payload.serverTimeMs === 'number') {
+        setClockDiffSeconds(Math.round((Date.now() - payload.serverTimeMs) / 1000));
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to start two-factor setup.');
     } finally {
@@ -529,14 +552,30 @@ function SuperAdminMfaSetup({
     void fetchSetup(false);
   }, [fetchSetup]);
 
+  const copySecret = async () => {
+    if (!setup?.secret) return;
+    try {
+      await navigator.clipboard.writeText(setup.secret);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('Unable to copy automatically. Select and copy the manual setup key below.');
+    }
+  };
+
   const verify = async (event: React.FormEvent) => {
     event.preventDefault();
+    const cleanCode = code.replace(/\D/g, '').slice(0, 6);
+    if (cleanCode.length !== 6) {
+      setError('Enter the current 6-digit code from your authenticator app.');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const result = await apiFetch<{ recoveryCodes: string[] }>('/api/admin/super-mfa/verify', {
         method: 'POST',
-        body: JSON.stringify({ code: code.replace(/\s+/g, '') }),
+        body: JSON.stringify({ code: cleanCode, clientTimeMs: Date.now() }),
       });
       setRecoveryCodes(result.recoveryCodes);
       setComplete(true);
@@ -562,12 +601,29 @@ function SuperAdminMfaSetup({
       </div>
     );
   }
+
+  const clockOutOfSync = clockDiffSeconds !== null && Math.abs(clockDiffSeconds) > 60;
+
   return (
     <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
       <Card className="mx-auto max-w-lg space-y-4 p-6 sm:p-8">
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin Security</p>
         <h1 className="text-2xl font-bold text-[#111318]">Set up two-factor authentication</h1>
-        <p className="text-sm text-[#697386]">Scan the QR code below with Google Authenticator, Authy, 1Password, or Microsoft Authenticator, ensure your device time is set to automatic, then enter the current 6-digit code.</p>
+        <p className="text-sm text-[#697386]">
+          Scan this QR code with Google Authenticator, Authy, 1Password, or Microsoft Authenticator, then enter the fresh 6-digit code.
+        </p>
+        <div className="rounded-lg border border-[#E5E7EB] bg-[#F5F7FA] p-3 text-xs text-[#4B5563]">
+          <strong>Important:</strong> If you added a <strong>DEVBUILD</strong> entry during an earlier attempt, delete the old entry in your authenticator app first so you do not read an outdated code.
+        </div>
+        {clockOutOfSync && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+            <strong>Clock mismatch detected:</strong> Your browser clock differs from the server by{' '}
+            {Math.abs(clockDiffSeconds) >= 3600
+              ? `${Math.round(Math.abs(clockDiffSeconds) / 3600)} hour(s)`
+              : `${Math.round(Math.abs(clockDiffSeconds) / 60)} minute(s)`}
+            . Turn on automatic Date &amp; Time on your computer and phone so authenticator codes match.
+          </div>
+        )}
         {encryptionConfigured === false && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
             <strong>Server configuration required:</strong> Add <code className="font-mono">TOKEN_ENCRYPTION_KEY</code> to your server environment (<code>.env</code> or host secrets) and restart the server before enrolling 2FA.
@@ -599,14 +655,42 @@ function SuperAdminMfaSetup({
               </div>
             </div>
             <div className="rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3">
-              <p className="text-xs font-semibold text-[#697386]">Manual setup key</p>
-              <code className="mt-1 block break-all text-sm font-semibold text-[#111318]">{setup.secret}</code>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[#697386]">Manual setup key (active key ends in {setup.secret.slice(-4)})</p>
+                <button
+                  type="button"
+                  onClick={() => void copySecret()}
+                  className="text-xs font-semibold text-[#1877F2] hover:underline"
+                >
+                  {copied ? 'Copied' : 'Copy key'}
+                </button>
+              </div>
+              <code className="mt-1.5 block break-all font-mono text-sm font-semibold tracking-wider text-[#111318]">
+                {formatTotpSecret(setup.secret)}
+              </code>
             </div>
             <form onSubmit={verify} className="space-y-3">
               <label htmlFor="super-admin-totp" className="block text-xs font-semibold text-[#111318]">Authenticator code</label>
-              <input id="super-admin-totp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="000000" className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 font-mono text-sm tracking-widest" />
-              <button type="submit" disabled={busy || code.length !== 6} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Verifying…' : 'Verify and enable'}</button>
+              <input
+                id="super-admin-totp"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={12}
+                required
+                value={code}
+                onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 font-mono text-sm tracking-widest"
+              />
+              <button type="submit" disabled={busy || code.length !== 6} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
+                {busy ? 'Verifying…' : 'Verify and enable'}
+              </button>
             </form>
+            {typeof setup.serverTimeMs === 'number' && !clockOutOfSync && (
+              <p className="text-center text-[11px] text-[#697386]">
+                Server UTC clock: {new Date(setup.serverTimeMs).toISOString().replace('T', ' ').slice(0, 19)} UTC · Device clock synced
+              </p>
+            )}
           </>
         ) : !error ? <LoadingSkeleton rows={2} /> : null}
       </Card>
