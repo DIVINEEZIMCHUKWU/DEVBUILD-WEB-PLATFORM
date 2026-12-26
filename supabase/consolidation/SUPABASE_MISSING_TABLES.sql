@@ -545,7 +545,7 @@ CREATE TABLE IF NOT EXISTS public.super_admin_mfa_recovery_codes (
 );
 
 -- ----------------------------------------------------------------------------
--- I. MEDIA ASSET METADATA (1 table — replaces base64 uploaded_assets)
+-- I. MEDIA ASSET METADATA (media_assets + legacy non-avatar uploaded_assets)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.media_assets (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -557,6 +557,16 @@ CREATE TABLE IF NOT EXISTS public.media_assets (
   purpose text NOT NULL DEFAULT 'avatar' CHECK (purpose IN ('avatar', 'project_cover', 'showcase_image', 'message_attachment', 'project_attachment')),
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (bucket_id, storage_path)
+);
+
+CREATE TABLE IF NOT EXISTS public.uploaded_assets (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  mime_type text NOT NULL,
+  data_base64 text NOT NULL,
+  size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+  purpose text NOT NULL DEFAULT 'project_cover',
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 
 COMMIT;

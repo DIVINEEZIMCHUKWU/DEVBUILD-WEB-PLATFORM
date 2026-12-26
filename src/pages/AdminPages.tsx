@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -282,6 +282,8 @@ interface SuperAdminDashboardResponse {
     groupConversations: number;
     projectConversations: number;
     totalMessages: number;
+    suspendedUsers?: number;
+    githubConnectedUsers?: number;
   };
   pendingShowcase: SuperAdminShowcaseEntry[];
   recentDiscussions: SuperAdminDiscussion[];
@@ -294,16 +296,31 @@ export function SuperAdminEntryPage() {
   return user?.role === 'super_admin' ? <SuperAdminMfaGate /> : <SuperAdminLoginPage />;
 }
 
-function SuperAdminMfaGate() {
+export function SuperAdminMfaGate({ children }: { children?: React.ReactNode } = {}) {
   const { signOut } = useAuth();
-  const [status, setStatus] = useState<{ enabled: boolean; verified: boolean } | null>(null);
+  const [status, setStatus] = useState<{
+    enabled: boolean;
+    verified: boolean;
+    remainingRecoveryCodes?: number;
+    encryptionConfigured?: boolean;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsReauth, setNeedsReauth] = useState(false);
 
   const loadStatus = useCallback(async () => {
     try {
-      const result = await apiFetch<{ enabled: boolean; verified: boolean }>('/api/admin/super-mfa/status');
-      setStatus({ enabled: result.enabled, verified: Boolean(result.verified) });
+      const result = await apiFetch<{
+        enabled: boolean;
+        verified: boolean;
+        remainingRecoveryCodes?: number;
+        encryptionConfigured?: boolean;
+      }>('/api/admin/super-mfa/status');
+      setStatus({
+        enabled: result.enabled,
+        verified: Boolean(result.verified),
+        remainingRecoveryCodes: result.remainingRecoveryCodes ?? 0,
+        encryptionConfigured: result.encryptionConfigured,
+      });
       setError(null);
       setNeedsReauth(false);
     } catch (err) {
@@ -317,8 +334,18 @@ function SuperAdminMfaGate() {
               headers: { Authorization: `Bearer ${token}` },
               body: '{}',
             });
-            const retry = await apiFetch<{ enabled: boolean; verified: boolean }>('/api/admin/super-mfa/status');
-            setStatus({ enabled: retry.enabled, verified: Boolean(retry.verified) });
+            const retry = await apiFetch<{
+              enabled: boolean;
+              verified: boolean;
+              remainingRecoveryCodes?: number;
+              encryptionConfigured?: boolean;
+            }>('/api/admin/super-mfa/status');
+            setStatus({
+              enabled: retry.enabled,
+              verified: Boolean(retry.verified),
+              remainingRecoveryCodes: retry.remainingRecoveryCodes ?? 0,
+              encryptionConfigured: retry.encryptionConfigured,
+            });
             setError(null);
             setNeedsReauth(false);
             return;
@@ -368,11 +395,27 @@ function SuperAdminMfaGate() {
     );
   }
   if (status === null) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
-  if (!status.enabled) return <SuperAdminMfaSetup onComplete={() => void loadStatus()} />;
-  if (!status.verified) return <SuperAdminMfaChallenge onVerified={() => setStatus({ enabled: true, verified: true })} />;
+  if (!status.enabled) {
+    return (
+      <SuperAdminMfaSetup
+        encryptionConfigured={status.encryptionConfigured}
+        onComplete={() => void loadStatus()}
+      />
+    );
+  }
+  if (!status.verified) {
+    return (
+      <SuperAdminMfaChallenge
+        onVerified={() => void loadStatus()}
+      />
+    );
+  }
+  if (children) return <>{children}</>;
   return (
     <SuperAdminDashboardPage
-      onRequireChallenge={() => setStatus({ enabled: true, verified: false })}
+      remainingRecoveryCodes={status.remainingRecoveryCodes}
+      onMfaStatusChanged={() => void loadStatus()}
+      onRequireChallenge={() => setStatus((prev) => ({ enabled: true, verified: false, remainingRecoveryCodes: prev?.remainingRecoveryCodes, encryptionConfigured: prev?.encryptionConfigured }))}
     />
   );
 }
@@ -447,26 +490,54 @@ function SuperAdminMfaChallenge({ onVerified }: { onVerified: () => void }) {
   );
 }
 
-function SuperAdminMfaSetup({ onComplete }: { onComplete: () => void }) {
-  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string } | null>(null);
+function SuperAdminMfaSetup({
+  onComplete,
+  encryptionConfigured,
+}: {
+  onComplete: () => void;
+  encryptionConfigured?: boolean;
+}) {
+  const [setup, setSetup] = useState<{ secret: string; otpauthUrl: string; qrCodeDataUrl?: string } | null>(null);
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
+  const [regenerating, setRegenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [complete, setComplete] = useState(false);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const startedRef = useRef(false);
+
+  const fetchSetup = useCallback(async (regenerate = false) => {
+    setError(null);
+    if (regenerate) setRegenerating(true);
+    try {
+      const payload = await apiFetch<{ secret: string; otpauthUrl: string; qrCodeDataUrl?: string }>(
+        '/api/admin/super-mfa/setup',
+        { method: 'POST', body: JSON.stringify({ regenerate }) },
+      );
+      setSetup(payload);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to start two-factor setup.');
+    } finally {
+      setRegenerating(false);
+    }
+  }, []);
 
   useEffect(() => {
-    void apiFetch<{ secret: string; otpauthUrl: string }>('/api/admin/super-mfa/setup', { method: 'POST', body: '{}' })
-      .then(setSetup)
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Unable to start two-factor setup.'));
-  }, []);
+    // Guard against React StrictMode double-mounting
+    if (startedRef.current) return;
+    startedRef.current = true;
+    void fetchSetup(false);
+  }, [fetchSetup]);
 
   const verify = async (event: React.FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
-      const result = await apiFetch<{ recoveryCodes: string[] }>('/api/admin/super-mfa/verify', { method: 'POST', body: JSON.stringify({ code }) });
+      const result = await apiFetch<{ recoveryCodes: string[] }>('/api/admin/super-mfa/verify', {
+        method: 'POST',
+        body: JSON.stringify({ code: code.replace(/\s+/g, '') }),
+      });
       setRecoveryCodes(result.recoveryCodes);
       setComplete(true);
     } catch (err) {
@@ -496,18 +567,44 @@ function SuperAdminMfaSetup({ onComplete }: { onComplete: () => void }) {
       <Card className="mx-auto max-w-lg space-y-4 p-6 sm:p-8">
         <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#F27A21]">Super Admin Security</p>
         <h1 className="text-2xl font-bold text-[#111318]">Set up two-factor authentication</h1>
-        <p className="text-sm text-[#697386]">Add this secret to an authenticator app, set your device time to automatic, then enter its current six-digit code. If the code changes while you are typing, use the new one.</p>
+        <p className="text-sm text-[#697386]">Scan the QR code below with Google Authenticator, Authy, 1Password, or Microsoft Authenticator, ensure your device time is set to automatic, then enter the current 6-digit code.</p>
+        {encryptionConfigured === false && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+            <strong>Server configuration required:</strong> Add <code className="font-mono">TOKEN_ENCRYPTION_KEY</code> to your server environment (<code>.env</code> or host secrets) and restart the server before enrolling 2FA.
+          </div>
+        )}
         <ErrorBanner message={error} onDismiss={() => setError(null)} />
         {setup ? (
           <>
-            <a href={setup.otpauthUrl} className="inline-flex rounded-lg bg-[#111318] px-4 py-2 text-sm font-semibold text-white">Open authenticator app</a>
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-4">
+              {setup.qrCodeDataUrl ? (
+                <img
+                  src={setup.qrCodeDataUrl}
+                  alt="Super Admin authenticator QR code"
+                  width={220}
+                  height={220}
+                  className="h-[220px] w-[220px] rounded-lg border border-[#E5E7EB] bg-white p-2"
+                />
+              ) : null}
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <a href={setup.otpauthUrl} className="inline-flex rounded-lg bg-[#111318] px-3.5 py-2 text-xs font-semibold text-white">Open authenticator app</a>
+                <button
+                  type="button"
+                  disabled={regenerating}
+                  onClick={() => void fetchSetup(true)}
+                  className="inline-flex rounded-lg border border-[#D1D5DB] bg-white px-3.5 py-2 text-xs font-semibold text-[#111318] hover:bg-[#F3F4F6] disabled:opacity-50"
+                >
+                  {regenerating ? 'Generating…' : 'Generate new key'}
+                </button>
+              </div>
+            </div>
             <div className="rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3">
               <p className="text-xs font-semibold text-[#697386]">Manual setup key</p>
               <code className="mt-1 block break-all text-sm font-semibold text-[#111318]">{setup.secret}</code>
             </div>
             <form onSubmit={verify} className="space-y-3">
               <label htmlFor="super-admin-totp" className="block text-xs font-semibold text-[#111318]">Authenticator code</label>
-              <input id="super-admin-totp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))} className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 text-sm" />
+              <input id="super-admin-totp" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="000000" className="w-full rounded-lg border border-[#E5E7EB] px-3.5 py-2.5 font-mono text-sm tracking-widest" />
               <button type="submit" disabled={busy || code.length !== 6} className="w-full rounded-lg bg-[#111318] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? 'Verifying…' : 'Verify and enable'}</button>
             </form>
           </>
@@ -609,7 +706,7 @@ function SuperAdminLoginPage() {
     try {
       sessionStorage.setItem('devbuild_auth_next', '/admin/super');
       const { error: resetErr } = await supabase.auth.resetPasswordForEmail(targetEmail, {
-        redirectTo: `${window.location.origin}/auth/callback`,
+        redirectTo: `${window.location.origin}/auth/reset-password`,
       });
       if (resetErr) {
         setError(resetErr.message);
@@ -726,8 +823,12 @@ function SuperAdminLoginPage() {
 /** Super-admin command center built on the existing platform controls and review APIs. */
 export function SuperAdminDashboardPage({
   onRequireChallenge,
+  onMfaStatusChanged,
+  remainingRecoveryCodes,
 }: {
   onRequireChallenge?: () => void;
+  onMfaStatusChanged?: () => void;
+  remainingRecoveryCodes?: number;
 } = {}) {
   const [data, setData] = useState<SuperAdminDashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -839,6 +940,8 @@ export function SuperAdminDashboardPage({
                 ['Group chats', data.kpis.groupConversations],
                 ['Project chats', data.kpis.projectConversations],
                 ['Chat messages', data.kpis.totalMessages],
+                ['Suspended accounts', data.kpis.suspendedUsers ?? 0],
+                ['GitHub connected', data.kpis.githubConnectedUsers ?? 0],
               ].map(([label, value]) => (
                 <Card key={String(label)} className="p-4">
                   <div className="text-xs font-medium text-[#697386]">{label}</div>
@@ -946,10 +1049,159 @@ export function SuperAdminDashboardPage({
             </section>
 
             <SuperAdminAccountCard />
+            <SuperAdminMfaManagementCard
+              initialRemainingCodes={remainingRecoveryCodes}
+              onResetComplete={onMfaStatusChanged}
+              onLock={onRequireChallenge ? () => void lockTwoFactor() : undefined}
+            />
           </>
         )}
       </div>
     </AdminLayout>
+  );
+}
+
+function SuperAdminMfaManagementCard({
+  initialRemainingCodes,
+  onResetComplete,
+  onLock,
+}: {
+  initialRemainingCodes?: number;
+  onResetComplete?: () => void;
+  onLock?: () => void;
+}) {
+  const [remainingCodes, setRemainingCodes] = useState<number | null>(
+    typeof initialRemainingCodes === 'number' ? initialRemainingCodes : null,
+  );
+  const [newCodes, setNewCodes] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof initialRemainingCodes === 'number') {
+      setRemainingCodes(initialRemainingCodes);
+    } else {
+      void apiFetch<{ remainingRecoveryCodes?: number }>('/api/admin/super-mfa/status')
+        .then((res) => setRemainingCodes(res.remainingRecoveryCodes ?? 0))
+        .catch(() => undefined);
+    }
+  }, [initialRemainingCodes]);
+
+  const handleRegenerate = async () => {
+    setBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const res = await apiFetch<{ recoveryCodes: string[] }>('/api/admin/super-mfa/recovery-codes/regenerate', {
+        method: 'POST',
+        body: '{}',
+      });
+      setNewCodes(res.recoveryCodes);
+      setRemainingCodes(res.recoveryCodes.length);
+      setSuccess('Generated 10 new single-use recovery codes. Save them somewhere safe now — they will not be shown again.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to regenerate recovery codes.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReset = async () => {
+    setBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch('/api/admin/super-mfa/reset', { method: 'POST', body: '{}' });
+      setConfirmReset(false);
+      onResetComplete?.();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to reset two-factor authentication.');
+      setConfirmReset(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="p-5 sm:p-6 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-[#111318]">Two-Factor Authentication (2FA) Controls</h2>
+          <p className="mt-1 text-xs text-[#697386]">
+            Manage single-use recovery codes or reset your authenticator app to re-enroll a new device.
+          </p>
+        </div>
+        <span className="rounded-full bg-[#F5F7FA] border border-[#E5E7EB] px-3 py-1 text-xs font-semibold text-[#111318]">
+          {remainingCodes === null ? 'Checking codes…' : `${remainingCodes} unused recovery codes`}
+        </span>
+      </div>
+
+      <ErrorBanner message={error} onDismiss={() => setError(null)} />
+      <SuccessBanner message={success} onDismiss={() => setSuccess(null)} />
+
+      {newCodes && (
+        <div className="rounded-xl border border-[#E5E7EB] bg-[#F9FAFB] p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#111318]">New recovery codes (shown once)</span>
+            <button
+              type="button"
+              onClick={() => setNewCodes(null)}
+              className="text-xs font-semibold text-[#697386] hover:text-[#111318]"
+            >
+              Hide
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {newCodes.map((c) => (
+              <code key={c} className="rounded border border-[#E5E7EB] bg-white px-2 py-1 text-center font-mono text-xs text-[#111318]">
+                {c}
+              </code>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-2.5">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleRegenerate()}
+          className="rounded-lg bg-[#111318] px-4 py-2 text-xs font-semibold text-white hover:bg-[#242A35] disabled:opacity-50"
+        >
+          Regenerate recovery codes
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setConfirmReset(true)}
+          className="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+        >
+          Reset &amp; re-enroll 2FA
+        </button>
+        {onLock && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onLock}
+            className="rounded-lg border border-[#D1D5DB] bg-white px-4 py-2 text-xs font-semibold text-[#111318] hover:bg-[#F9FAFB] disabled:opacity-50"
+          >
+            Lock 2FA session
+          </button>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmReset}
+        title="Reset and re-enroll 2FA?"
+        description="This removes your current authenticator secret and invalidates all existing recovery codes. You will be prompted immediately to scan a new QR code."
+        confirmLabel="Reset 2FA"
+        danger
+        onCancel={() => setConfirmReset(false)}
+        onConfirm={() => void handleReset()}
+      />
+    </Card>
   );
 }
 

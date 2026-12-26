@@ -34,7 +34,7 @@ DECLARE
     'github_connections', 'project_repositories', 'github_activity', 'github_collaborator_invites',
     'knowledge_articles', 'knowledge_article_versions', 'assistant_query_logs',
     'super_admin_mfa', 'super_admin_mfa_recovery_codes',
-    'media_assets'
+    'media_assets', 'uploaded_assets'
   ];
 BEGIN
   FOREACH t IN ARRAY new_tables LOOP
@@ -720,6 +720,9 @@ DROP POLICY IF EXISTS "Owners or admins delete media assets" ON public.media_ass
 CREATE POLICY "Owners or admins delete media assets"
   ON public.media_assets FOR DELETE TO authenticated
   USING (owner_id = auth.uid() OR public.is_admin());
+
+-- uploaded_assets (server-authorized via service_role only)
+REVOKE ALL ON TABLE public.uploaded_assets FROM anon, authenticated;
 
 COMMIT;
 

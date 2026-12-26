@@ -49,6 +49,9 @@ export function SignInPage() {
     mapOAuthError(params.get('error_description') || params.get('error')),
   );
   const [setupNotice, setSetupNotice] = useState<string | null>(null);
+  const [forgotMode, setForgotMode] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (user) {
@@ -80,29 +83,72 @@ export function SignInPage() {
     e.preventDefault();
     setError(null);
     setSetupNotice(null);
+    setInfoNotice(null);
     setSubmitting(true);
     try {
       const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/sign-in';
       const payload = mode === 'register' ? { email, password, fullName } : { email, password };
       const res = await apiFetch<{
-        user: AuthenticatedUser;
+        user?: AuthenticatedUser;
         accessToken?: string | null;
         refreshToken?: string | null;
+        emailConfirmationRequired?: boolean;
+        message?: string;
       }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (mode === 'register' && (res.emailConfirmationRequired || !res.accessToken)) {
+        setPassword('');
+        setInfoNotice(
+          res.message ||
+            'Account created. Check your inbox to confirm your email address before signing in.',
+        );
+        return;
+      }
       if (isSupabaseConfigured && supabase && res.accessToken && res.refreshToken) {
         await supabase.auth.setSession({
           access_token: res.accessToken,
           refresh_token: res.refreshToken,
         });
       }
-      await afterAuth(res.user);
+      if (res.user) {
+        await afterAuth(res.user);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setInfoNotice(null);
+    setSetupNotice(null);
+    if (!email.trim()) {
+      setError('Enter the email address associated with your account.');
+      return;
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setError('Password recovery requires Supabase Auth to be configured.');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const { error: resetErr } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: `${window.location.origin}/auth/reset-password`,
+      });
+      if (resetErr) {
+        setError(resetErr.message);
+        return;
+      }
+      setInfoNotice('If an account exists for that email, a password reset link has been sent. Open it on this device to choose a new password.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send password reset email.');
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -176,6 +222,13 @@ export function SignInPage() {
           <div className="mt-6 space-y-3">
             <ErrorBanner message={error} onDismiss={() => setError(null)} />
 
+            {infoNotice && (
+              <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs text-[#065F46] flex items-start gap-2.5 leading-relaxed">
+                <Info className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
+                <span>{infoNotice}</span>
+              </div>
+            )}
+
             {setupNotice && (
               <div className="p-3.5 rounded-xl bg-[#1877F2]/6 border border-[#1877F2]/25 text-xs text-[#111318] flex items-start gap-2.5 leading-relaxed">
                 <Info className="w-4 h-4 text-[#1877F2] shrink-0 mt-0.5" />
@@ -228,72 +281,123 @@ export function SignInPage() {
             <div className="h-px flex-1 bg-[#E5E7EB]" />
           </div>
 
-          <form onSubmit={handleEmailSubmit} className="space-y-4">
-            {mode === 'register' && (
+          {forgotMode ? (
+            <form onSubmit={handleForgotSubmit} className="space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-[#111318] mb-1.5">Full Name</label>
+                <label className="block text-xs font-semibold text-[#111318] mb-1.5">Email Address</label>
                 <input
-                  type="text"
+                  type="email"
                   required
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Your full name"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@domain.com"
                   className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
                 />
               </div>
-            )}
+              <button
+                type="submit"
+                disabled={resetBusy}
+                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-50 rounded-lg transition-colors"
+              >
+                {resetBusy ? 'Sending reset link...' : 'Send password reset link'}
+              </button>
+              <div className="text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForgotMode(false);
+                    setError(null);
+                    setInfoNotice(null);
+                  }}
+                  className="text-xs font-semibold text-[#697386] hover:text-[#111318]"
+                >
+                  Back to sign in
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleEmailSubmit} className="space-y-4">
+              {mode === 'register' && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#111318] mb-1.5">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="Your full name"
+                    className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+                  />
+                </div>
+              )}
 
-            <div>
-              <label className="block text-xs font-semibold text-[#111318] mb-1.5">Email Address</label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@domain.com"
-                className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#111318] mb-1.5">Password</label>
-              <input
-                type="password"
-                required
-                minLength={mode === 'register' ? 8 : undefined}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
-                className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
-              />
-            </div>
-
-            {config?.superAdminBootstrapAvailable && !config.superAdminExists && (
-              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#F5F7FA] border border-[#E5E7EB] cursor-pointer">
+              <div>
+                <label className="block text-xs font-semibold text-[#111318] mb-1.5">Email Address</label>
                 <input
-                  type="checkbox"
-                  checked={claimSuperAdmin}
-                  onChange={(e) => setClaimSuperAdmin(e.target.checked)}
-                  className="mt-0.5 rounded border-[#E5E7EB] text-[#1877F2]"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@domain.com"
+                  className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
                 />
-                <span className="text-xs text-[#111318]">
-                  <strong>First-run setup:</strong>{' '}
-                  {mode === 'register'
-                    ? 'Claim the initial Super Administrator role when creating the allow-listed owner account.'
-                    : 'Claim the initial Super Administrator role after signing in to the allow-listed owner account.'}{' '}
-                  This option locks once claimed.
-                </span>
-              </label>
-            )}
+              </div>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-50 rounded-lg transition-colors"
-            >
-              {submitting ? 'Please wait...' : mode === 'signin' ? 'Sign In' : 'Create Account'}
-            </button>
-          </form>
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold text-[#111318]">Password</label>
+                  {mode === 'signin' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotMode(true);
+                        setError(null);
+                        setInfoNotice(null);
+                      }}
+                      className="text-xs font-medium text-[#1877F2] hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  required
+                  minLength={mode === 'register' ? 8 : undefined}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
+                  className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+                />
+              </div>
+
+              {config?.superAdminBootstrapAvailable && !config.superAdminExists && (
+                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#F5F7FA] border border-[#E5E7EB] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={claimSuperAdmin}
+                    onChange={(e) => setClaimSuperAdmin(e.target.checked)}
+                    className="mt-0.5 rounded border-[#E5E7EB] text-[#1877F2]"
+                  />
+                  <span className="text-xs text-[#111318]">
+                    <strong>First-run setup:</strong>{' '}
+                    {mode === 'register'
+                      ? 'Claim the initial Super Administrator role when creating the allow-listed owner account.'
+                      : 'Claim the initial Super Administrator role after signing in to the allow-listed owner account.'}{' '}
+                    This option locks once claimed.
+                  </span>
+                </label>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-50 rounded-lg transition-colors"
+              >
+                {submitting ? 'Please wait...' : mode === 'signin' ? 'Sign In' : 'Create Account'}
+              </button>
+            </form>
+          )}
 
           <div className="mt-6 text-center text-sm text-[#697386]">
             {mode === 'signin' ? (
@@ -374,6 +478,7 @@ export function OAuthCallbackPage() {
     const state = params.get('state');
     const accessToken = hashParams.get('access_token');
     const refreshToken = hashParams.get('refresh_token');
+    const flowType = params.get('type') || hashParams.get('type');
 
     const storedNext = sessionStorage.getItem('devbuild_auth_next') || '';
     const rawNext = params.get('next') || storedNext;
@@ -449,6 +554,12 @@ export function OAuthCallbackPage() {
           return;
         }
 
+        if (flowType === 'recovery') {
+          setStatusMessage('Redirecting to password reset...');
+          navigate('/auth/reset-password', { replace: true });
+          return;
+        }
+
         await claimSuperAdminIfRequested();
 
         setStatusMessage('Loading your DEVBUILD profile...');
@@ -506,3 +617,189 @@ export function OAuthCallbackPage() {
     </PublicLayout>
   );
 }
+
+export function ResetPasswordPage() {
+  const { refreshUser } = useAuth();
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const [ready, setReady] = useState(false);
+  const [hasSession, setHasSession] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      if (!isSupabaseConfigured || !supabase) {
+        if (active) {
+          setError('Supabase Auth is not configured on this environment.');
+          setReady(true);
+        }
+        return;
+      }
+
+      const code = params.get('code');
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const accessToken = hashParams.get('access_token');
+      const refreshToken = hashParams.get('refresh_token');
+
+      if (code) {
+        window.history.replaceState({}, document.title, '/auth/reset-password');
+        const { error: exErr } = await supabase.auth.exchangeCodeForSession(code);
+        if (exErr && active) {
+          setError(mapOAuthError(exErr.message) || 'This password reset link is invalid or has expired.');
+          setReady(true);
+          return;
+        }
+      } else if (accessToken && refreshToken) {
+        window.history.replaceState({}, document.title, '/auth/reset-password');
+        const { error: setErr } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: refreshToken,
+        });
+        if (setErr && active) {
+          setError(mapOAuthError(setErr.message) || 'This password reset link is invalid or has expired.');
+          setReady(true);
+          return;
+        }
+      }
+
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) {
+        try {
+          await apiFetch('/api/auth/session', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${data.session.access_token}` },
+            body: '{}',
+          });
+        } catch {
+          // continue; password update uses the verified recovery session directly
+        }
+        if (active) setHasSession(true);
+      } else if (active) {
+        setError('Your password reset link is missing or expired. Request a new reset link from the Sign In page.');
+      }
+      if (active) setReady(true);
+    };
+
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [params]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+    if (newPassword.length < 8) {
+      setError('Choose a password with at least 8 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError('The two passwords do not match.');
+      return;
+    }
+    if (!supabase) {
+      setError('Supabase Auth is not configured.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const { error: updateErr } = await supabase.auth.updateUser({ password: newPassword });
+      if (updateErr) {
+        setError(updateErr.message);
+        return;
+      }
+      const { data: refreshed } = await supabase.auth.getSession();
+      if (refreshed.session?.access_token) {
+        await apiFetch('/api/auth/session', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${refreshed.session.access_token}` },
+          body: '{}',
+        }).catch(() => undefined);
+      }
+      setNewPassword('');
+      setConfirmPassword('');
+      setSuccess('Your password has been updated. Redirecting you to your dashboard...');
+      const hydrated = await refreshUser();
+      window.setTimeout(() => {
+        if (hydrated?.role === 'super_admin') navigate('/admin/super', { replace: true });
+        else if (hydrated?.accountState === 'active') navigate('/app/dashboard', { replace: true });
+        else navigate('/auth/sign-in', { replace: true });
+      }, 1200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update your password.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <PublicLayout>
+      <div className="min-h-[calc(100vh-14rem)] flex items-center justify-center px-4 py-12 bg-[#F5F7FA]">
+        <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-2xl p-6 sm:p-8 shadow-xs space-y-5">
+          <div className="text-center">
+            <h1 className="text-2xl font-bold text-[#111318]">Set a new password</h1>
+            <p className="mt-2 text-sm text-[#697386]">Choose a strong password (at least 8 characters) for your DEVBUILD account.</p>
+          </div>
+          <ErrorBanner message={error} onDismiss={() => setError(null)} />
+          {success && (
+            <div className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs text-[#065F46]">
+              {success}
+            </div>
+          )}
+          {!ready ? (
+            <p className="text-center text-sm text-[#697386]">Verifying your reset link...</p>
+          ) : hasSession && !success ? (
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#111318] mb-1.5">New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 8 characters"
+                  className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#111318] mb-1.5">Confirm New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repeat new password"
+                  className="w-full px-3.5 py-2.5 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1877F2]/30 focus:border-[#1877F2]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#1877F2] hover:bg-[#1464CC] disabled:opacity-50 rounded-lg transition-colors"
+              >
+                {busy ? 'Updating password...' : 'Update Password'}
+              </button>
+            </form>
+          ) : null}
+          <div className="text-center">
+            <Link to="/auth/sign-in" className="text-xs font-semibold text-[#1877F2] hover:underline">
+              Return to Sign In
+            </Link>
+          </div>
+        </div>
+      </div>
+    </PublicLayout>
+  );
+}
+

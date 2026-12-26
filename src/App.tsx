@@ -14,7 +14,7 @@ import {
   PublicShowcaseDetailPage,
   PublicShowcasePage,
 } from './pages/PublicPages';
-import { OAuthCallbackPage, SignInPage } from './pages/AuthPages';
+import { OAuthCallbackPage, ResetPasswordPage, SignInPage } from './pages/AuthPages';
 import {
   OnboardingAcademicPage,
   OnboardingCollaborationPage,
@@ -62,6 +62,7 @@ import {
   AdminUserDetailPage,
   AdminUsersPage,
   SuperAdminEntryPage,
+  SuperAdminMfaGate,
 } from './pages/AdminPages';
 import { AdminKnowledgePage } from './pages/AdminKnowledgePage';
 
@@ -136,6 +137,9 @@ function RequireStaff({ children }: { children: React.ReactNode }) {
   if (!['moderator', 'admin', 'super_admin'].includes(user.role)) {
     return <Navigate to="/app/dashboard" replace />;
   }
+  if (user.role === 'super_admin') {
+    return <SuperAdminMfaGate>{children}</SuperAdminMfaGate>;
+  }
   return <>{children}</>;
 }
 
@@ -148,6 +152,9 @@ function RequireAdmin({ children }: { children: React.ReactNode }) {
   }
   if (user.accountState !== 'active') return <Navigate to="/onboarding" replace />;
   if (!['admin', 'super_admin'].includes(user.role)) return <Navigate to="/admin" replace />;
+  if (user.role === 'super_admin') {
+    return <SuperAdminMfaGate>{children}</SuperAdminMfaGate>;
+  }
   return <>{children}</>;
 }
 
@@ -193,6 +200,7 @@ export default function App() {
           <Route path="/community-guidelines" element={<PolicyPage type="guidelines" />} />
           <Route path="/auth/sign-in" element={<SignInPage />} />
           <Route path="/auth/callback" element={<OAuthCallbackPage />} />
+          <Route path="/auth/reset-password" element={<ResetPasswordPage />} />
 
           {/* Mandatory Onboarding Routes */}
           <Route

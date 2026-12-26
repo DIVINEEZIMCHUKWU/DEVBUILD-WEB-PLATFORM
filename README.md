@@ -12,11 +12,12 @@ DevBuild is **institution-independent**. No university, school, or employer affi
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, React Router
 - **Backend Server**: Express (`server.ts`) hosting REST API routes and the server-side Gemini Assistant endpoint
-- **Production Database & Auth Target**: **Supabase** (PostgreSQL, Auth, Storage, Realtime, Row Level Security)
-  - Complete SQL migrations and RLS policies live in `/supabase/migrations/`
+- **Database, Auth, Storage & Realtime**: **Supabase ONLY** (PostgreSQL, Auth, Storage, Realtime, Row Level Security)
+  - Migrations live in `/supabase/migrations/`
+  - Consolidation scripts live in `/supabase/consolidation/`
   - Browser Supabase client: `/src/lib/supabase.ts`
   - Server Supabase client helper: `/src/server/supabase.ts`
-- **Local Development Fallback**: Existing `node:sqlite` (`data/devguild.db`) backend remains intact so non-Supabase local inspection continues to work without mock data while Supabase credentials are being provisioned.
+  - All persistent application data, auth identities, avatars, and Super Admin MFA metadata live in Supabase (no SQLite database or fallback).
 
 ---
 
@@ -34,16 +35,25 @@ Copy `.env.example` to your local environment or configure secrets in your hosti
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Alias (Docs) | Compatibility alias checked by server helper if `SUPABASE_ANON_KEY` is unset. |
 | `SUPABASE_URL` | Server | Optional explicit server-side Supabase URL. |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Server-only Secret** | Privileged Supabase service-role key. **Never expose in `VITE_*` variables or client bundles.** |
+| `TOKEN_ENCRYPTION_KEY` | **Server-only Secret** | AES-256-GCM key used to encrypt Super Admin TOTP secrets, sign MFA verification cookies, and encrypt GitHub OAuth tokens. |
+| `SUPER_ADMIN_BOOTSTRAP_EMAIL` | Server (Optional) | Allow-listed owner email permitted for first-run Super Admin claim when no Super Admin exists yet. |
+| `GITHUB_CLIENT_ID` | Server (Optional) | GitHub OAuth App Client ID for repository integration. |
+| `GITHUB_CLIENT_SECRET` | **Server-only Secret** (Optional) | GitHub OAuth App Client Secret. |
+| `GITHUB_WEBHOOK_SECRET` | **Server-only Secret** (Optional) | HMAC secret for verifying GitHub repository webhook payloads. |
+| `GITHUB_ORG_NAME` | Server (Optional) | Optional GitHub organization slug for organization-managed repos. |
 | `GOOGLE_CLIENT_ID` | Server (Optional) | Only needed if using direct server Google OAuth instead of Supabase Auth. |
 | `GOOGLE_CLIENT_SECRET` | **Server-only Secret** (Optional) | Only needed if using direct server Google OAuth instead of Supabase Auth. |
 
+### Local Development (VS Code on `http://localhost:3000`)
+
+1. Install dependencies: `npm install`
+2. Copy `.env.example` to `.env` and fill in your Supabase keys and `TOKEN_ENCRYPTION_KEY` (generate with `openssl rand -hex 32`).
+3. Start the full-stack dev server: `npm run dev` (runs Express + Vite middleware on `http://localhost:3000`).
+4. Ensure `http://localhost:3000/auth/callback` and `http://localhost:3000/auth/reset-password` are listed in **Supabase Dashboard → Authentication → URL Configuration → Redirect URLs**.
+
 ### Why `SESSION_SECRET` Is Not Required
 
-Earlier versions of `.env.example` listed `SESSION_SECRET`, but the server never read it:
-- With **Supabase Auth**, sessions are cryptographically signed JWTs managed and refreshed by Supabase automatically.
-- In the local SQLite fallback (`/src/server/auth.ts`), session cookies use cryptographically random 32-byte tokens stored as SHA-256 hashes in the database.
-
-Therefore `SESSION_SECRET` has been removed from `.env.example`.
+Sessions are cryptographically signed Supabase Auth JWTs synchronized into an `HttpOnly`, `SameSite=Lax` cookie (`devguild_session`), and Super Admin 2FA verification cookies are HMAC-signed using `TOKEN_ENCRYPTION_KEY`. Therefore `SESSION_SECRET` is not required.
 
 ---
 

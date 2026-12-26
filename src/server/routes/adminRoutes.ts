@@ -1,5 +1,6 @@
 import { Router, type Response } from 'express';
 import crypto from 'node:crypto';
+import QRCode from 'qrcode';
 import { z } from 'zod';
 import { requireSupabaseAdmin, slugify } from '../helpers.ts';
 import {
@@ -462,12 +463,35 @@ router.post('/super-account/password', requireSuperAdmin, async (req: AuthedRequ
 });
 
 router.get('/super-mfa/status', requireMfaSetupRole, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
   try {
     const enabled = await isSuperAdminMfaEnabled(req.authUser!.id);
     const verified = enabled && hasValidSuperAdminMfaCookie(req, req.authUser!.id);
-    res.json({ enabled, verified });
-  } catch {
-    res.status(503).json({ error: 'Unable to check two-factor authentication status.' });
+    let remainingRecoveryCodes = 0;
+    if (enabled) {
+      const { count } = await adminSb
+        .from('super_admin_mfa_recovery_codes')
+        .select('code_hash', { count: 'exact', head: true })
+        .eq('user_id', req.authUser!.id)
+        .is('used_at', null);
+      remainingRecoveryCodes = count || 0;
+    }
+    res.json({
+      enabled,
+      verified,
+      remainingRecoveryCodes,
+      encryptionConfigured: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/super_admin_mfa/i.test(msg) && /schema cache|does not exist|PGRST205/i.test(msg)) {
+      res.status(503).json({
+        error: 'Table public.super_admin_mfa is missing in Supabase. Run SUPABASE_MISSING_TABLES.sql in the Supabase SQL Editor.',
+      });
+      return;
+    }
+    res.status(503).json({ error: msg || 'Unable to check two-factor authentication status.' });
   }
 });
 
@@ -534,33 +558,93 @@ router.post('/super-mfa/lock', requireMfaSetupRole, (req: AuthedRequest, res) =>
   res.json({ verified: false });
 });
 
+async function buildTotpSetupPayload(email: string, secret: string) {
+  const accountLabel = encodeURIComponent(`DEVBUILD:${email}`);
+  const issuer = encodeURIComponent('DEVBUILD Super Admin');
+  const otpauthUrl = `otpauth://totp/${accountLabel}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+  const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl, {
+    width: 220,
+    margin: 2,
+    errorCorrectionLevel: 'M',
+  });
+  return { secret, otpauthUrl, qrCodeDataUrl };
+}
+
 router.post('/super-mfa/setup', requireMfaSetupRole, async (req: AuthedRequest, res) => {
   const adminSb = requireSupabaseAdmin(res);
   if (!adminSb) return;
+  if (!(process.env.TOKEN_ENCRYPTION_KEY || '').trim()) {
+    res.status(503).json({
+      error: 'TOKEN_ENCRYPTION_KEY is not configured on the server. Add it to your environment (.env or Secrets) and restart.',
+    });
+    return;
+  }
+
   try {
-    if (await isSuperAdminMfaEnabled(req.authUser!.id)) {
+    const { data: existingRow, error: existingErr } = await adminSb
+      .from('super_admin_mfa')
+      .select('secret_ciphertext, secret_iv, secret_tag, enabled_at')
+      .eq('user_id', req.authUser!.id)
+      .maybeSingle();
+
+    if (existingErr) {
+      if (/super_admin_mfa/i.test(existingErr.message) && /schema cache|does not exist|PGRST205/i.test(existingErr.message)) {
+        res.status(503).json({
+          error: 'Table public.super_admin_mfa is missing in Supabase. Run SUPABASE_MISSING_TABLES.sql in the Supabase SQL Editor.',
+        });
+        return;
+      }
+      res.status(500).json({ error: existingErr.message || 'Unable to read two-factor setup state.' });
+      return;
+    }
+
+    if (existingRow?.enabled_at) {
       res.status(409).json({ error: 'Two-factor authentication is already enabled.' });
       return;
     }
-    const secret = base32Encode(crypto.randomBytes(20));
-    const encrypted = encryptTotpSecret(secret);
-    const { error } = await adminSb.from('super_admin_mfa').upsert(
-      {
-        user_id: req.authUser!.id,
-        secret_ciphertext: encrypted.ciphertext,
-        secret_iv: encrypted.iv,
-        secret_tag: encrypted.tag,
-        enabled_at: null,
-        last_used_step: null,
-      },
-      { onConflict: 'user_id' },
-    );
-    if (error) throw new Error(error.message);
-    const accountLabel = encodeURIComponent(`DEVBUILD:${req.authUser!.email}`);
-    const issuer = encodeURIComponent('DEVBUILD Super Admin');
-    res.json({ secret, otpauthUrl: `otpauth://totp/${accountLabel}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30` });
-  } catch {
-    res.status(503).json({ error: 'Two-factor setup needs the server encryption key configured.' });
+
+    const forceRegenerate = Boolean(req.body?.regenerate);
+    let secret = '';
+
+    // Reuse an existing pending (un-enabled) secret so React StrictMode double-mounts
+    // or page refreshes never invalidate the key already scanned into an authenticator app.
+    if (existingRow && !existingRow.enabled_at && !forceRegenerate) {
+      try {
+        secret = decryptTotpSecret({
+          secret_ciphertext: String(existingRow.secret_ciphertext),
+          secret_iv: String(existingRow.secret_iv),
+          secret_tag: String(existingRow.secret_tag),
+        });
+      } catch {
+        // Encryption key changed — fall through to generate a fresh pending secret.
+        secret = '';
+      }
+    }
+
+    if (!secret) {
+      secret = base32Encode(crypto.randomBytes(20));
+      const encrypted = encryptTotpSecret(secret);
+      const { error: upsertErr } = await adminSb.from('super_admin_mfa').upsert(
+        {
+          user_id: req.authUser!.id,
+          secret_ciphertext: encrypted.ciphertext,
+          secret_iv: encrypted.iv,
+          secret_tag: encrypted.tag,
+          enabled_at: null,
+          last_used_step: null,
+        },
+        { onConflict: 'user_id' },
+      );
+      if (upsertErr) {
+        res.status(500).json({ error: upsertErr.message || 'Unable to persist two-factor setup secret.' });
+        return;
+      }
+    }
+
+    const payload = await buildTotpSetupPayload(req.authUser!.email, secret);
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to start two-factor setup.' });
   }
 });
 
@@ -573,20 +657,24 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
     res.status(429).json({ error: 'Too many authenticator attempts. Try again in 15 minutes.' });
     return;
   }
-  const code = String(req.body?.code || '');
+  const code = String(req.body?.code || '').trim().replace(/\s+/g, '');
   if (!/^\d{6}$/.test(code)) {
     await registerMfaSetupFailure(ip, req.authUser!.id);
     res.status(400).json({ error: 'Enter the current six-digit authenticator code.' });
     return;
   }
 
-  const { data } = await adminSb
+  const { data, error: fetchErr } = await adminSb
     .from('super_admin_mfa')
     .select('secret_ciphertext, secret_iv, secret_tag')
     .eq('user_id', req.authUser!.id)
     .is('enabled_at', null)
     .maybeSingle();
 
+  if (fetchErr) {
+    res.status(500).json({ error: fetchErr.message || 'Unable to verify two-factor setup.' });
+    return;
+  }
   if (!data) {
     res.status(400).json({ error: 'Start two-factor setup first.' });
     return;
@@ -623,11 +711,57 @@ router.post('/super-mfa/verify', requireMfaSetupRole, async (req: AuthedRequest,
       method: 'totp',
     });
     await clearMfaFailures(ip, req.authUser!.id);
-    issueSuperAdminMfaCookie(res, req.authUser!.id, req);
+    const issued = issueSuperAdminMfaCookie(res, req.authUser!.id, req);
+    if (!issued) {
+      res.status(503).json({ error: 'Two-factor authentication was enabled, but TOKEN_ENCRYPTION_KEY is missing for issuing session cookies.' });
+      return;
+    }
     res.json({ enabled: true, verified: true, recoveryCodes });
-  } catch {
-    res.status(503).json({ error: 'Unable to verify two-factor setup.' });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to verify two-factor setup.' });
   }
+});
+
+// Regenerate 10 single-use recovery codes (requires active verified 2FA session)
+router.post('/super-mfa/recovery-codes/regenerate', requireSuperAdmin, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  const recoveryCodes = Array.from({ length: 10 }, () => crypto.randomBytes(8).toString('hex'));
+
+  await adminSb.from('super_admin_mfa_recovery_codes').delete().eq('user_id', userId);
+  const codeRows = recoveryCodes.map((rc) => ({
+    user_id: userId,
+    code_hash: crypto.createHash('sha256').update(rc).digest('hex'),
+  }));
+  const { error: insertErr } = await adminSb.from('super_admin_mfa_recovery_codes').insert(codeRows);
+  if (insertErr) {
+    res.status(500).json({ error: insertErr.message || 'Could not regenerate recovery codes.' });
+    return;
+  }
+
+  await writeSupabaseAuditLog(userId, 'SUPER_ADMIN_MFA_RECOVERY_REGENERATED', 'user', userId, {
+    count: recoveryCodes.length,
+  });
+  res.json({ recoveryCodes });
+});
+
+// Remove current 2FA enrollment so the Super Admin can re-enroll a new authenticator app
+router.post('/super-mfa/reset', requireSuperAdmin, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const userId = req.authUser!.id;
+  await adminSb.from('super_admin_mfa_recovery_codes').delete().eq('user_id', userId);
+  const { error: delErr } = await adminSb.from('super_admin_mfa').delete().eq('user_id', userId);
+  if (delErr) {
+    res.status(500).json({ error: delErr.message || 'Could not reset two-factor authentication.' });
+    return;
+  }
+  clearSuperAdminMfaCookie(res, req);
+  await writeSupabaseAuditLog(userId, 'SUPER_ADMIN_MFA_RESET_ENROLLMENT', 'user', userId, {});
+  res.json({ enabled: false, verified: false });
 });
 
 function groupCountsByDay(dates: Array<string | null | undefined>): Array<{ day: string; count: number }> {
@@ -671,6 +805,11 @@ router.get('/overview', requireStaff, async (_req, res) => {
       adminSb.from('showcase_entries').select('id', { count: 'exact', head: true }).eq('status', 'approved'),
       adminSb.from('institutions').select('id, name'),
     ]);
+
+    if (profilesRes.error || projectsRes.error) {
+      res.status(500).json({ error: profilesRes.error?.message || projectsRes.error?.message || 'Unable to load admin overview.' });
+      return;
+    }
 
     const profiles = profilesRes.data || [];
     const projects = projectsRes.data || [];
@@ -783,7 +922,57 @@ router.get('/super-dashboard', requireSuperAdmin, async (_req, res) => {
       adminSb.from('profiles').select('user_id, display_name, full_name'),
     ]);
 
+    const firstError =
+      totalUsersRes.error ||
+      activeMembersRes.error ||
+      totalProjectsRes.error ||
+      pendingReportsRes.error ||
+      pendingShowcaseCountRes.error ||
+      publishedShowcaseRes.error ||
+      discussionsCountRes.error ||
+      conversationsRes.error ||
+      messagesCountRes.error;
+    if (firstError) {
+      res.status(500).json({ error: firstError.message || 'Unable to load super dashboard data.' });
+      return;
+    }
+
     const convs = conversationsRes.data || [];
+    const recentConvsSlice = convs.slice(0, 8);
+    const recentConvIds = recentConvsSlice.map((c) => String(c.id));
+    const recentDiscList = recentDiscsRes.data || [];
+    const recentDiscIds = recentDiscList.map((d) => String(d.id));
+
+    const [suspendedRes, githubRes, commentsRes, convMembersRes, convMsgsRes] = await Promise.all([
+      adminSb.from('profiles').select('user_id', { count: 'exact', head: true }).eq('account_state', 'suspended'),
+      adminSb.from('github_connections').select('user_id', { count: 'exact', head: true }),
+      recentDiscIds.length > 0
+        ? adminSb.from('discussion_comments').select('discussion_id').in('discussion_id', recentDiscIds).eq('is_deleted', false)
+        : Promise.resolve({ data: [] as Array<{ discussion_id: string }> }),
+      recentConvIds.length > 0
+        ? adminSb.from('conversation_members').select('conversation_id').in('conversation_id', recentConvIds)
+        : Promise.resolve({ data: [] as Array<{ conversation_id: string }> }),
+      recentConvIds.length > 0
+        ? adminSb.from('messages').select('conversation_id').in('conversation_id', recentConvIds).eq('is_deleted', false)
+        : Promise.resolve({ data: [] as Array<{ conversation_id: string }> }),
+    ]);
+
+    const commentCountMap = new Map<string, number>();
+    for (const c of commentsRes.data || []) {
+      const id = String(c.discussion_id);
+      commentCountMap.set(id, (commentCountMap.get(id) || 0) + 1);
+    }
+    const memberCountMap = new Map<string, number>();
+    for (const m of convMembersRes.data || []) {
+      const id = String(m.conversation_id);
+      memberCountMap.set(id, (memberCountMap.get(id) || 0) + 1);
+    }
+    const msgCountMap = new Map<string, number>();
+    for (const m of convMsgsRes.data || []) {
+      const id = String(m.conversation_id);
+      msgCountMap.set(id, (msgCountMap.get(id) || 0) + 1);
+    }
+
     const profileName = new Map(
       (profilesRes.data || []).map((p) => [String(p.user_id), String(p.display_name || p.full_name || 'Member')]),
     );
@@ -799,24 +988,24 @@ router.get('/super-dashboard', requireSuperAdmin, async (_req, res) => {
       submitter_name: profileName.get(String(se.submitted_by)) || 'Member',
     }));
 
-    const recentDiscussions = (recentDiscsRes.data || []).map((d) => ({
+    const recentDiscussions = recentDiscList.map((d) => ({
       id: d.id,
       title: d.title,
       created_at: d.created_at,
       category: catName.get(String(d.category_id)) || 'General',
       author_name: profileName.get(String(d.author_id)) || 'Member',
-      comment_count: 0,
+      comment_count: commentCountMap.get(String(d.id)) || 0,
     }));
 
-    const recentConversations = convs.slice(0, 8).map((c) => ({
+    const recentConversations = recentConvsSlice.map((c) => ({
       id: c.id,
       type: c.type,
       label:
         c.type === 'direct'
           ? 'Private direct conversation'
           : String(c.name || '').trim() || (c.type === 'project' ? 'Project conversation' : 'Group conversation'),
-      member_count: 0,
-      message_count: 0,
+      member_count: memberCountMap.get(String(c.id)) || 0,
+      message_count: msgCountMap.get(String(c.id)) || 0,
       last_activity: c.updated_at || c.created_at,
     }));
 
@@ -824,6 +1013,8 @@ router.get('/super-dashboard', requireSuperAdmin, async (_req, res) => {
       kpis: {
         totalUsers: totalUsersRes.count || 0,
         activeMembers: activeMembersRes.count || 0,
+        suspendedUsers: suspendedRes.count || 0,
+        githubConnectedUsers: githubRes.count || 0,
         totalProjects: totalProjectsRes.count || 0,
         pendingReports: pendingReportsRes.count || 0,
         pendingShowcase: pendingShowcaseCountRes.count || 0,

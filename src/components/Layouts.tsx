@@ -338,7 +338,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           </Link>
           {isStaff && (
             <Link
-              to="/admin"
+              to={user?.role === 'super_admin' ? '/admin/super' : '/admin'}
               className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold text-[#F27A21] bg-[#F27A21]/8 hover:bg-[#F27A21]/14 transition-colors"
             >
               <Shield className="w-4 h-4 shrink-0" />
@@ -495,7 +495,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
                 </Link>
                 {isStaff && (
                   <Link
-                    to="/admin"
+                    to={user?.role === 'super_admin' ? '/admin/super' : '/admin'}
                     onClick={() => setMobileMenuOpen(false)}
                     className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold text-[#F27A21]"
                   >
