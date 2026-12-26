@@ -295,15 +295,42 @@ export function SuperAdminEntryPage() {
 }
 
 function SuperAdminMfaGate() {
+  const { signOut } = useAuth();
   const [status, setStatus] = useState<{ enabled: boolean; verified: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsReauth, setNeedsReauth] = useState(false);
 
   const loadStatus = useCallback(async () => {
     try {
       const result = await apiFetch<{ enabled: boolean; verified: boolean }>('/api/admin/super-mfa/status');
       setStatus({ enabled: result.enabled, verified: Boolean(result.verified) });
       setError(null);
+      setNeedsReauth(false);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        // Attempt once to recover a Supabase client session into the HttpOnly server cookie
+        const token = await getSupabaseAccessToken(true);
+        if (token) {
+          try {
+            await apiFetch('/api/auth/session', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body: '{}',
+            });
+            const retry = await apiFetch<{ enabled: boolean; verified: boolean }>('/api/admin/super-mfa/status');
+            setStatus({ enabled: retry.enabled, verified: Boolean(retry.verified) });
+            setError(null);
+            setNeedsReauth(false);
+            return;
+          } catch {
+            // fall through to clean re-authentication prompt
+          }
+        }
+        setNeedsReauth(true);
+        setError('Your server session expired or could not be verified. Please sign in again.');
+        return;
+      }
+      setNeedsReauth(false);
       setError(err instanceof ApiError ? err.message : 'Unable to check two-factor setup.');
     }
   }, []);
@@ -312,7 +339,34 @@ function SuperAdminMfaGate() {
     void loadStatus();
   }, [loadStatus]);
 
-  if (error) return <div className="mx-auto max-w-xl p-6"><ErrorBanner message={error} onDismiss={() => setError(null)} /></div>;
+  if (error) {
+    return (
+      <div className="min-h-screen bg-[#F5F7FA] px-4 py-12">
+        <Card className="mx-auto max-w-md space-y-4 p-6">
+          <ErrorBanner message={error} onDismiss={needsReauth ? undefined : () => setError(null)} />
+          <div className="flex flex-wrap gap-2">
+            {needsReauth ? (
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="rounded-lg bg-[#111318] px-4 py-2 text-xs font-semibold text-white hover:bg-[#242A35]"
+              >
+                Sign in again
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void loadStatus()}
+                className="rounded-lg bg-[#111318] px-4 py-2 text-xs font-semibold text-white hover:bg-[#242A35]"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        </Card>
+      </div>
+    );
+  }
   if (status === null) return <div className="mx-auto max-w-xl p-6"><LoadingSkeleton rows={2} /></div>;
   if (!status.enabled) return <SuperAdminMfaSetup onComplete={() => void loadStatus()} />;
   if (!status.verified) return <SuperAdminMfaChallenge onVerified={() => setStatus({ enabled: true, verified: true })} />;
@@ -508,14 +562,21 @@ function SuperAdminLoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const { error: authErr } = await supabase.auth.signInWithPassword({
+      const { data: authData, error: authErr } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password,
       });
-      if (authErr) {
-        setError(authErr.message);
+      if (authErr || !authData.session?.access_token) {
+        setError(authErr?.message || 'Unable to establish an authentication session.');
         return;
       }
+      await apiFetch('/api/auth/session', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authData.session.access_token}`,
+        },
+        body: '{}',
+      });
       setPassword('');
       const hydrated = await refreshUser();
       if (!hydrated || hydrated.role !== 'super_admin') {
@@ -893,7 +954,7 @@ export function SuperAdminDashboardPage({
 }
 
 function SuperAdminAccountCard() {
-  const { user } = useAuth();
+  const { user, setUser } = useAuth();
   const [newEmail, setNewEmail] = useState(user?.email || '');
   const [emailSaving, setEmailSaving] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
@@ -925,23 +986,25 @@ function SuperAdminAccountCard() {
       setEmailError('Enter a different email address than your current one.');
       return;
     }
-    if (!supabase) {
-      setEmailError('Supabase Auth is not configured in this environment.');
-      return;
-    }
 
     setEmailSaving(true);
     try {
-      const { error: updateError } = await supabase.auth.updateUser({ email: trimmed });
-      if (updateError) {
-        setEmailError(updateError.message || 'Could not start email change. You may need to sign in again.');
-        return;
+      const res = await apiFetch<{ user: typeof user }>('/api/admin/super-account/email', {
+        method: 'POST',
+        body: JSON.stringify({ email: trimmed }),
+      });
+      if (res.user) {
+        setUser(res.user);
       }
       setEmailSuccess(
-        `Confirmation sent. Check your inbox to verify changing your Super Admin login email to ${trimmed}. Your Super Admin role stays linked to your account.`,
+        `Your Super Admin login email has been updated to ${trimmed} in Supabase Auth. Your Super Admin role and 2FA remain linked to your account.`,
       );
     } catch (err) {
-      setEmailError(err instanceof Error ? err.message : 'Could not update your email.');
+      setEmailError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not update your email. Please try again.',
+      );
     } finally {
       setEmailSaving(false);
     }
@@ -952,33 +1015,30 @@ function SuperAdminAccountCard() {
     setError(null);
     setSuccess(null);
 
-    if (newPassword.length < 12) {
-      setError('Choose a password with at least 12 characters.');
+    if (newPassword.length < 8) {
+      setError('Choose a password with at least 8 characters.');
       return;
     }
     if (newPassword !== confirmPassword) {
       setError('The two passwords do not match.');
       return;
     }
-    if (!supabase) {
-      setError('Supabase Auth is not configured in this environment.');
-      return;
-    }
 
     setSaving(true);
     try {
-      const { error: updateError } = await supabase.auth.updateUser({
-        password: newPassword,
+      await apiFetch<{ ok: boolean }>('/api/admin/super-account/password', {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
       });
-      if (updateError) {
-        setError(updateError.message || 'Could not update your password. You may need to sign in again.');
-        return;
-      }
       setNewPassword('');
       setConfirmPassword('');
       setSuccess('Your Super Admin password has been updated in Supabase Auth.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update your password.');
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not update your password. Please try again.',
+      );
     } finally {
       setSaving(false);
     }
@@ -1019,11 +1079,11 @@ function SuperAdminAccountCard() {
                 disabled={emailSaving}
                 className="rounded-lg border border-[#1877F2] bg-white px-4 py-2 text-xs font-semibold text-[#1877F2] transition-colors hover:bg-[#1877F2]/5 disabled:opacity-50 whitespace-nowrap"
               >
-                {emailSaving ? 'Sending link…' : 'Update email'}
+                {emailSaving ? 'Updating email…' : 'Update email'}
               </button>
             </div>
             <p className="text-[11px] text-[#697386]">
-              Current login: <span className="font-medium text-[#111318]">{user?.email || '—'}</span>. Supabase sends a verification link before switching emails.
+              Current login: <span className="font-medium text-[#111318]">{user?.email || '—'}</span>. Updates your Supabase Auth login email immediately while keeping your Super Admin role and 2FA intact.
             </p>
           </form>
 
@@ -1041,9 +1101,9 @@ function SuperAdminAccountCard() {
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     autoComplete="new-password"
-                    minLength={12}
+                    minLength={8}
                     required
-                    placeholder="At least 12 characters"
+                    placeholder="At least 8 characters"
                     className="w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 pr-10 text-sm text-[#111318] focus:border-[#1877F2] focus:outline-none"
                   />
                   <button
@@ -1065,7 +1125,7 @@ function SuperAdminAccountCard() {
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     autoComplete="new-password"
-                    minLength={12}
+                    minLength={8}
                     required
                     placeholder="Repeat new password"
                     className="w-full rounded-lg border border-[#E5E7EB] bg-white px-3 py-2 pr-10 text-sm text-[#111318] focus:border-[#1877F2] focus:outline-none"

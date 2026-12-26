@@ -59,17 +59,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const hydrateSupabaseSessionUser = useCallback(async (authUser: Parameters<typeof loadOrCreateSupabaseUser>[0]) => {
-    const supabaseUser = await loadOrCreateSupabaseUser(authUser);
-    try {
-      // The Express database is authoritative for platform roles. Resolve it after
-      // Supabase identity hydration so role changes survive refresh and OAuth sign-in.
-      const response = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/me');
-      return response.user || supabaseUser;
-    } catch {
-      return supabaseUser;
-    }
-  }, []);
+  const hydrateSupabaseSessionUser = useCallback(
+    async (authUser: Parameters<typeof loadOrCreateSupabaseUser>[0], accessToken?: string) => {
+      const supabaseUser = await loadOrCreateSupabaseUser(authUser);
+      try {
+        const headers: HeadersInit | undefined = accessToken
+          ? { Authorization: `Bearer ${accessToken}` }
+          : undefined;
+        // Sync verified Supabase JWT into the HttpOnly server session cookie and fetch
+        // the authoritative server-hydrated user (including role).
+        const response = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/session', {
+          method: 'POST',
+          headers,
+          body: '{}',
+        });
+        return response.user || supabaseUser;
+      } catch {
+        try {
+          const fallback = await apiFetch<{ user: AuthenticatedUser | null }>('/api/auth/me');
+          return fallback.user || supabaseUser;
+        } catch {
+          return supabaseUser;
+        }
+      }
+    },
+    [],
+  );
 
   const refreshUser = useCallback(async () => {
     try {
@@ -77,7 +92,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (isSupabaseConfigured && supabase) {
         const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
         if (!sessionErr && sessionData.session?.user) {
-          const hydrated = await hydrateSupabaseSessionUser(sessionData.session.user);
+          const hydrated = await hydrateSupabaseSessionUser(
+            sessionData.session.user,
+            sessionData.session.access_token,
+          );
           setUser(hydrated);
           return hydrated;
         }
@@ -118,7 +136,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
-        void hydrateSupabaseSessionUser(session.user)
+        void hydrateSupabaseSessionUser(session.user, session.access_token)
           .then((sbUser) => {
             setUser(sbUser);
             setLoading(false);

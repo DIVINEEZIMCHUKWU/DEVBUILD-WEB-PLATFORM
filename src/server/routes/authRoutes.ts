@@ -55,6 +55,7 @@ async function ensureInitialSupabaseUserRecords(params: {
     const username = await ensureUniqueUsername(displayName, params.userId);
     await adminSb.from('profiles').insert({
       user_id: params.userId,
+      email: params.email.trim().toLowerCase(),
       username,
       full_name: params.fullName?.trim() || '',
       display_name: displayName,
@@ -225,6 +226,14 @@ router.get('/auth/me', (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
 });
 
+// Sync a verified Supabase Auth Bearer token into the HttpOnly server session cookie
+router.post('/auth/session', requireAuth, (req: AuthedRequest, res) => {
+  if (req.supabaseAccessToken) {
+    setSupabaseSessionCookie(res, req.supabaseAccessToken, req);
+  }
+  res.json({ user: req.authUser });
+});
+
 // Email + Password Registration (Supabase Auth)
 const registerSchema = z.object({
   email: z.string().email().max(180),
@@ -293,6 +302,8 @@ router.post('/auth/register', async (req, res) => {
   res.status(201).json({
     user,
     emailConfirmationRequired: !signUpData.session,
+    accessToken: signUpData.session?.access_token || null,
+    refreshToken: signUpData.session?.refresh_token || null,
   });
 });
 
@@ -346,7 +357,11 @@ router.post('/auth/sign-in', async (req, res) => {
   }
 
   setSupabaseSessionCookie(res, authData.session.access_token, req);
-  res.json({ user });
+  res.json({
+    user,
+    accessToken: authData.session.access_token,
+    refreshToken: authData.session.refresh_token,
+  });
 });
 
 // Direct Google OAuth 2.0 Initiation (optional fallback when GOOGLE_CLIENT_ID is set)

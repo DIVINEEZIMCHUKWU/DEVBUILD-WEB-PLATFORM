@@ -383,6 +383,7 @@ async function ensureSupabaseUserRows(
 
         await adminSb.from('profiles').insert({
           user_id: authUser.id,
+          email: normalizedEmail,
           username,
           full_name: fullName,
           display_name: displayName,
@@ -499,7 +500,17 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
 
 export function requireActiveMember(req: AuthedRequest, res: Response, next: NextFunction): void {
   if (!req.authUser) {
-    res.status(401).json({ error: 'Authentication required.' });
+    if (req.authErrorCode === 'AUTH_NOT_CONFIGURED') {
+      res.status(503).json({
+        error: req.authErrorMessage || 'Authentication service is not configured on the server.',
+        code: req.authErrorCode,
+      });
+      return;
+    }
+    res.status(401).json({
+      error: req.authErrorMessage || 'Authentication required. Please sign in to continue.',
+      code: req.authErrorCode || 'AUTH_REQUIRED',
+    });
     return;
   }
   if (req.authUser.accountState === 'registered' || req.authUser.accountState === 'onboarding_incomplete') {
@@ -530,7 +541,17 @@ export function requireActiveMember(req: AuthedRequest, res: Response, next: Nex
 export function requireRole(allowedRoles: PlatformRole[]) {
   return async (req: AuthedRequest, res: Response, next: NextFunction): Promise<void> => {
     if (!req.authUser) {
-      res.status(401).json({ error: 'Authentication required.' });
+      if (req.authErrorCode === 'AUTH_NOT_CONFIGURED') {
+        res.status(503).json({
+          error: req.authErrorMessage || 'Authentication service is not configured on the server.',
+          code: req.authErrorCode,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: req.authErrorMessage || 'Authentication required. Please sign in to continue.',
+        code: req.authErrorCode || 'AUTH_REQUIRED',
+      });
       return;
     }
     if (req.authUser.accountState !== 'active') {
