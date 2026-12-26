@@ -420,6 +420,11 @@ export function OAuthCallbackPage() {
           return;
         }
 
+        // Keep Express API authentication in sync with the browser Supabase
+        // session. This protects same-origin requests that rely on the HttpOnly
+        // session cookie while apiFetch continues to send the bearer token.
+        await apiFetch('/api/auth/session', { method: 'POST' });
+
         await claimSuperAdminIfRequested();
 
         setStatusMessage('Loading your DEVBUILD profile...');

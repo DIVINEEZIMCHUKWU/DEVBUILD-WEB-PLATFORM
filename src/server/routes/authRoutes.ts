@@ -225,6 +225,17 @@ router.get('/auth/me', (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
 });
 
+// Persist a verified Supabase OAuth session in the same-origin HttpOnly cookie
+// used by Express. The bearer token is verified by attachAuth before this route.
+router.post('/auth/session', requireAuth, (req: AuthedRequest, res) => {
+  if (!req.supabaseAccessToken) {
+    res.status(401).json({ error: 'A verified Supabase Auth session is required.' });
+    return;
+  }
+  setSupabaseSessionCookie(res, req.supabaseAccessToken, req);
+  res.json({ user: req.authUser });
+});
+
 // Email + Password Registration (Supabase Auth)
 const registerSchema = z.object({
   email: z.string().email().max(180),

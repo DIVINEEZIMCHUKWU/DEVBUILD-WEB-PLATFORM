@@ -111,25 +111,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (!isSupabaseConfigured || !supabase) return;
 
+    let disposed = false;
+    let hydrationTimer: number | undefined;
     const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
+        if (hydrationTimer !== undefined) window.clearTimeout(hydrationTimer);
         setUser(null);
         setUnreadNotifications(0);
         return;
       }
       if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
-        void hydrateSupabaseSessionUser(session.user)
-          .then((sbUser) => {
-            setUser(sbUser);
-            setLoading(false);
-          })
-          .catch(() => {
-            setLoading(false);
-          });
+        // Supabase holds an auth lock while notifying listeners. Defer profile/API
+        // hydration until after the callback returns so getSession and PostgREST
+        // calls do not race the PKCE exchange or token refresh.
+        if (hydrationTimer !== undefined) window.clearTimeout(hydrationTimer);
+        hydrationTimer = window.setTimeout(() => {
+          if (disposed) return;
+          void hydrateSupabaseSessionUser(session.user)
+            .then((sbUser) => {
+              if (disposed) return;
+              setUser(sbUser);
+              setLoading(false);
+            })
+            .catch(() => {
+              if (!disposed) setLoading(false);
+            });
+        }, 0);
       }
     });
 
     return () => {
+      disposed = true;
+      if (hydrationTimer !== undefined) window.clearTimeout(hydrationTimer);
       listener.subscription.unsubscribe();
     };
   }, [refreshConfig, refreshUser, hydrateSupabaseSessionUser]);
