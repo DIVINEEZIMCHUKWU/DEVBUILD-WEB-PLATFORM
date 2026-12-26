@@ -179,33 +179,41 @@ router.get('/skills', async (req, res) => {
       return;
     }
 
-    const categories = catRes.data || [];
+    const categories = (catRes.data || []).map((c) => ({
+      ...c,
+      id: String(c.id),
+      name: String(c.name),
+      sortOrder: Number(c.sort_order || 0),
+    }));
     const catMap = new Map(
       categories.map((c) => [
-        String(c.id),
-        { name: String(c.name), sortOrder: Number(c.sort_order || 0) },
+        c.id,
+        { name: c.name, sortOrder: c.sortOrder },
       ]),
     );
 
     const skills = (skillRes.data || [])
+      .filter((s) => s.id && s.name)
       .map((s) => {
-        const cat = catMap.get(String(s.category_id));
-        if (!cat) return null;
+        const catId = s.category_id ? String(s.category_id) : '';
+        const cat = catMap.get(catId);
         return {
           id: String(s.id),
-          category_id: String(s.category_id),
-          category_name: cat.name,
+          categoryId: catId,
+          category_id: catId,
+          categoryName: cat?.name || 'General',
+          category_name: cat?.name || 'General',
           name: String(s.name),
-          slug: String(s.slug),
+          slug: String(s.slug || ''),
+          isActive: Boolean(s.is_active),
           is_active: Boolean(s.is_active),
-          _sort: cat.sortOrder,
+          _sort: cat?.sortOrder ?? 999,
         };
       })
-      .filter((s): s is NonNullable<typeof s> => Boolean(s))
-      .filter((s) => (!categoryId || s.category_id === categoryId))
+      .filter((s) => (!categoryId || s.categoryId === categoryId))
       .filter(
         (s) =>
-          !q || s.name.toLowerCase().includes(q) || s.category_name.toLowerCase().includes(q),
+          !q || s.name.toLowerCase().includes(q) || s.categoryName.toLowerCase().includes(q),
       )
       .sort((a, b) => a._sort - b._sort || a.name.localeCompare(b.name))
       .map(({ _sort: _ignored, ...rest }) => rest);

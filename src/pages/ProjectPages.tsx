@@ -290,6 +290,8 @@ export function ExploreProjectsPage() {
 export function CreateProjectPage() {
   const navigate = useNavigate();
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(true);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
@@ -309,11 +311,35 @@ export function CreateProjectPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const loadSkills = () => {
+    setSkillsLoading(true);
+    setSkillsError(null);
+    apiFetch<{ skills: Array<SkillItem & { category_id?: string; category_name?: string; is_active?: boolean }> }>('/api/skills')
+      .then((d) => {
+        const normalized = (d.skills || [])
+          .filter((s) => s && s.id && s.name)
+          .map((s) => ({
+            id: String(s.id),
+            categoryId: String(s.categoryId || s.category_id || ''),
+            categoryName: s.categoryName || s.category_name || 'General',
+            name: String(s.name),
+            slug: String(s.slug || ''),
+            isActive: Boolean(s.isActive ?? s.is_active ?? true),
+          }));
+        setSkills(normalized);
+      })
+      .catch((err) => {
+        setSkillsError(err instanceof Error ? err.message : 'Unable to load technical skills directory.');
+      })
+      .finally(() => setSkillsLoading(false));
+  };
+
   useEffect(() => {
-    apiFetch<{ skills: SkillItem[] }>('/api/skills').then((d) => setSkills(d.skills)).catch(() => {});
+    loadSkills();
   }, []);
 
   const toggleSkill = (id: string) => {
+    if (!id) return;
     setSelectedSkillIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
@@ -323,21 +349,28 @@ export function CreateProjectPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (selectedSkillIds.length === 0) {
-      setError('Select at least one required technical skill.');
+    const techStack = techStackText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (skills.length > 0 && selectedSkillIds.length === 0) {
+      setError('Select at least one required technical skill from the Skills list above.');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (skills.length === 0 && techStack.length === 0) {
+      setError('Enter at least one technology in Preferred Tech Stack.');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     if (requiredRoles.length === 0) {
       setError('Select at least one required team role.');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
     setError(null);
     setSaving(true);
     try {
-      const techStack = techStackText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
       const res = await apiFetch<{ slug: string }>('/api/projects', {
         method: 'POST',
         body: JSON.stringify({
@@ -482,37 +515,70 @@ export function CreateProjectPage() {
 
           {/* Required Skills */}
           <div>
-            <label className="block text-xs font-semibold mb-1.5">
-              Required Technical Skills * ({selectedSkillIds.length} selected)
-            </label>
-            <input
-              type="text"
-              value={skillSearch}
-              onChange={(e) => setSkillSearch(e.target.value)}
-              placeholder="Filter skills..."
-              className="w-full sm:w-72 px-3 py-1.5 text-xs border border-[#E5E7EB] rounded-lg mb-2"
-            />
-            <div className="max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 bg-[#F5F7FA] border border-[#E5E7EB] rounded-xl">
-              {skills
-                .filter((s) => !skillSearch || s.name.toLowerCase().includes(skillSearch.toLowerCase()))
-                .map((s) => {
-                  const chosen = selectedSkillIds.includes(s.id);
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => toggleSkill(s.id)}
-                      className={`px-2.5 py-1.5 text-xs rounded-md border text-left truncate ${
-                        chosen
-                          ? 'bg-[#1877F2] text-white border-[#1877F2]'
-                          : 'bg-white text-[#111318] border-[#E5E7EB]'
-                      }`}
-                    >
-                      {s.name}
-                    </button>
-                  );
-                })}
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs font-semibold">
+                Required Technical Skills {skills.length > 0 ? '*' : '(optional — directory unseeded)'}{' '}
+                <span className="font-normal text-[#697386]">({selectedSkillIds.length} selected)</span>
+              </label>
+              {skillsError && (
+                <button
+                  type="button"
+                  onClick={loadSkills}
+                  className="text-xs font-semibold text-[#1877F2] hover:underline"
+                >
+                  Retry loading skills
+                </button>
+              )}
             </div>
+            {skillsLoading ? (
+              <div className="p-4 bg-[#F5F7FA] border border-[#E5E7EB] rounded-xl text-xs text-[#697386]">
+                Loading technical skills directory...
+              </div>
+            ) : skillsError ? (
+              <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
+                {skillsError}
+              </div>
+            ) : skills.length === 0 ? (
+              <div className="p-4 bg-[#F5F7FA] border border-[#E5E7EB] rounded-xl text-xs text-[#4B5563] space-y-1">
+                <p className="font-semibold text-[#111318]">No skills are loaded in the directory yet.</p>
+                <p>
+                  You can still publish this project using the <strong>Preferred Tech Stack</strong> field below. To populate the full skills directory, an admin can run{' '}
+                  <code className="font-mono text-[#111318]">supabase/migrations/002_seed_reference_data.sql</code> in Supabase.
+                </p>
+              </div>
+            ) : (
+              <>
+                <input
+                  type="text"
+                  value={skillSearch}
+                  onChange={(e) => setSkillSearch(e.target.value)}
+                  placeholder="Filter skills..."
+                  className="w-full sm:w-72 px-3 py-1.5 text-xs border border-[#E5E7EB] rounded-lg mb-2"
+                />
+                <div className="max-h-40 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 bg-[#F5F7FA] border border-[#E5E7EB] rounded-xl">
+                  {skills
+                    .filter((s) => !skillSearch || s.name.toLowerCase().includes(skillSearch.toLowerCase()))
+                    .map((s) => {
+                      const chosen = selectedSkillIds.includes(s.id);
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => toggleSkill(s.id)}
+                          aria-pressed={chosen}
+                          className={`px-2.5 py-1.5 text-xs rounded-md border text-left truncate transition-colors ${
+                            chosen
+                              ? 'bg-[#1877F2] text-white border-[#1877F2] font-semibold'
+                              : 'bg-white text-[#111318] border-[#E5E7EB] hover:border-[#1877F2]/50'
+                          }`}
+                        >
+                          {s.name}
+                        </button>
+                      );
+                    })}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Required Roles */}

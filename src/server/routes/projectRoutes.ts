@@ -394,10 +394,10 @@ const createProjectSchema = z.object({
   objectives: z.string().min(10).max(2000),
   category: z.string().min(2).max(80),
   difficulty: z.enum(['Beginner', 'Intermediate', 'Advanced']),
-  requiredSkillIds: z.array(z.string()).min(1).max(20),
-  techStack: z.array(z.string()).min(1).max(20),
+  requiredSkillIds: z.array(z.string()).max(20).optional().default([]),
+  techStack: z.array(z.string()).min(1, 'Enter at least one technology in Preferred Tech Stack.').max(20),
   expectedTeamSize: z.number().int().min(1).max(30),
-  requiredRoles: z.array(z.string()).min(1).max(15),
+  requiredRoles: z.array(z.string()).min(1, 'Select at least one required team role.').max(15),
   estimatedDuration: z.string().min(2).max(60),
   recruitmentStatus: z.enum(['open', 'paused', 'closed']).default('open'),
   visibility: z.enum(['members_only', 'public_summary']).default('members_only'),
@@ -410,11 +410,25 @@ router.post('/projects', requireActiveMember, async (req: AuthedRequest, res) =>
 
   const parsed = createProjectSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Please complete all required project fields.' });
+    const firstIssue = parsed.error.issues[0];
+    const msg = firstIssue?.message || 'Please complete all required project fields.';
+    res.status(400).json({ error: msg });
     return;
   }
   const d = parsed.data;
   const userId = req.authUser!.id;
+
+  // Enforce selecting at least one directory skill when active skills exist in Supabase
+  if (d.requiredSkillIds.length === 0) {
+    const { count: activeSkillsCount } = await adminSb
+      .from('skills')
+      .select('id', { count: 'exact', head: true })
+      .eq('is_active', true);
+    if ((activeSkillsCount || 0) > 0) {
+      res.status(400).json({ error: 'Select at least one required technical skill.' });
+      return;
+    }
+  }
 
   const { data: flag } = await adminSb
     .from('feature_flags')
@@ -458,11 +472,14 @@ router.post('/projects', requireActiveMember, async (req: AuthedRequest, res) =>
   const projectId = String(created.id);
   if (d.requiredSkillIds.length > 0) {
     const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const validSkillIds = d.requiredSkillIds.filter((s) => uuidPattern.test(s));
+    const validSkillIds = Array.from(new Set(d.requiredSkillIds.filter((s) => uuidPattern.test(s))));
     if (validSkillIds.length > 0) {
-      await adminSb
+      const { error: psErr } = await adminSb
         .from('project_skills')
         .upsert(validSkillIds.map((skill_id) => ({ project_id: projectId, skill_id })));
+      if (psErr) {
+        console.error('[DEVBUILD Create Project] project_skills insert failed:', psErr.message);
+      }
     }
   }
 
