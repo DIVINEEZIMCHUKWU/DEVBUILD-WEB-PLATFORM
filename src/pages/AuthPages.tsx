@@ -84,10 +84,20 @@ export function SignInPage() {
     try {
       const endpoint = mode === 'register' ? '/api/auth/register' : '/api/auth/sign-in';
       const payload = mode === 'register' ? { email, password, fullName } : { email, password };
-      const res = await apiFetch<{ user: AuthenticatedUser }>(endpoint, {
+      const res = await apiFetch<{
+        user: AuthenticatedUser;
+        accessToken?: string | null;
+        refreshToken?: string | null;
+      }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (isSupabaseConfigured && supabase && res.accessToken && res.refreshToken) {
+        await supabase.auth.setSession({
+          access_token: res.accessToken,
+          refresh_token: res.refreshToken,
+        });
+      }
       await afterAuth(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
@@ -415,15 +425,36 @@ export function OAuthCallbackPage() {
         }
 
         const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
-        if (sessionErr || !sessionData.session?.user) {
+        if (sessionErr || !sessionData.session?.user || !sessionData.session.access_token) {
           setError('No active authentication session was returned. Please try signing in again.');
           return;
         }
 
+<<<<<<< HEAD
         // Keep Express API authentication in sync with the browser Supabase
         // session. This protects same-origin requests that rely on the HttpOnly
         // session cookie while apiFetch continues to send the bearer token.
         await apiFetch('/api/auth/session', { method: 'POST' });
+=======
+        // Sync verified Google OAuth Supabase JWT into the server HttpOnly session cookie
+        // before invoking any protected routes (like claim-super-admin or /admin/super).
+        try {
+          await apiFetch<{ user: AuthenticatedUser }>('/api/auth/session', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${sessionData.session.access_token}`,
+            },
+            body: '{}',
+          });
+        } catch (syncErr) {
+          setError(
+            syncErr instanceof Error
+              ? syncErr.message
+              : 'Unable to establish your server session after Google sign-in. Please try again.',
+          );
+          return;
+        }
+>>>>>>> 55d63e09b01ee486cf68d2e6287712fb2140e7ab
 
         await claimSuperAdminIfRequested();
 

@@ -377,6 +377,90 @@ router.post('/super-login', async (req: AuthedRequest, res) => {
   });
 });
 
+const superAccountEmailSchema = z.object({
+  email: z.string().trim().email().max(180),
+});
+
+const superAccountPasswordSchema = z.object({
+  newPassword: z.string().min(8).max(128),
+});
+
+// Update the authenticated Super Admin's login email via Supabase Admin API (requires active 2FA session)
+router.post('/super-account/email', requireSuperAdmin, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const parsed = superAccountEmailSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid email address.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  const nextEmail = parsed.data.email.trim().toLowerCase();
+  const currentEmail = req.authUser!.email.trim().toLowerCase();
+
+  if (nextEmail === currentEmail) {
+    res.status(400).json({ error: 'Enter a different email address than your current login email.' });
+    return;
+  }
+
+  const { error: authUpdateErr } = await adminSb.auth.admin.updateUserById(userId, {
+    email: nextEmail,
+    email_confirm: true,
+  });
+  if (authUpdateErr) {
+    const status = /already registered|already exists|duplicate/i.test(authUpdateErr.message) ? 409 : 400;
+    res.status(status).json({ error: authUpdateErr.message || 'Could not update Super Admin email.' });
+    return;
+  }
+
+  const { error: profileErr } = await adminSb
+    .from('profiles')
+    .update({ email: nextEmail, updated_at: new Date().toISOString() })
+    .eq('user_id', userId);
+  if (profileErr) {
+    console.error('[DEVBUILD Super Account Email] Profile email sync failed:', profileErr.message);
+  }
+
+  await writeSupabaseAuditLog(userId, 'SUPER_ADMIN_EMAIL_UPDATED', 'user', userId, {
+    previousEmail: currentEmail,
+    newEmail: nextEmail,
+  });
+
+  const user = await getHydratedUser(userId, {
+    email: nextEmail,
+    authProvider: req.authUser!.authProvider,
+    accessToken: req.supabaseAccessToken,
+  });
+
+  res.json({ user });
+});
+
+// Update the authenticated Super Admin's password via Supabase Admin API (requires active 2FA session)
+router.post('/super-account/password', requireSuperAdmin, async (req: AuthedRequest, res) => {
+  const adminSb = requireSupabaseAdmin(res);
+  if (!adminSb) return;
+
+  const parsed = superAccountPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    return;
+  }
+
+  const userId = req.authUser!.id;
+  const { error: authUpdateErr } = await adminSb.auth.admin.updateUserById(userId, {
+    password: parsed.data.newPassword,
+  });
+  if (authUpdateErr) {
+    res.status(400).json({ error: authUpdateErr.message || 'Could not update Super Admin password.' });
+    return;
+  }
+
+  await writeSupabaseAuditLog(userId, 'SUPER_ADMIN_PASSWORD_UPDATED', 'user', userId, {});
+  res.json({ ok: true });
+});
+
 router.get('/super-mfa/status', requireMfaSetupRole, async (req: AuthedRequest, res) => {
   try {
     const enabled = await isSuperAdminMfaEnabled(req.authUser!.id);
