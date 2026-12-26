@@ -430,12 +430,6 @@ export function OAuthCallbackPage() {
           return;
         }
 
-<<<<<<< HEAD
-        // Keep Express API authentication in sync with the browser Supabase
-        // session. This protects same-origin requests that rely on the HttpOnly
-        // session cookie while apiFetch continues to send the bearer token.
-        await apiFetch('/api/auth/session', { method: 'POST' });
-=======
         // Sync verified Google OAuth Supabase JWT into the server HttpOnly session cookie
         // before invoking any protected routes (like claim-super-admin or /admin/super).
         try {
@@ -454,7 +448,6 @@ export function OAuthCallbackPage() {
           );
           return;
         }
->>>>>>> 55d63e09b01ee486cf68d2e6287712fb2140e7ab
 
         await claimSuperAdminIfRequested();
 

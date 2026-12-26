@@ -968,16 +968,6 @@ function SuperAdminAccountCard() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const hasSupabaseAuthSession = async (): Promise<boolean> => {
-    if (!supabase) return false;
-    const { data, error: sessionError } = await supabase.auth.getSession();
-    if (!sessionError && data.session) return true;
-
-    // A transient token expiry can be repaired from the stored refresh token.
-    const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
-    return !refreshError && Boolean(refreshed.session);
-  };
-
   useEffect(() => {
     if (user?.email) setNewEmail(user.email);
   }, [user?.email]);
@@ -999,23 +989,12 @@ function SuperAdminAccountCard() {
 
     setEmailSaving(true);
     try {
-<<<<<<< HEAD
-      if (!(await hasSupabaseAuthSession())) {
-        setEmailError('Your Supabase sign-in session has expired. Sign out and sign in again before changing your email.');
-        return;
-      }
-      const { error: updateError } = await supabase.auth.updateUser({ email: trimmed });
-      if (updateError) {
-        setEmailError(updateError.message || 'Could not start email change. You may need to sign in again.');
-        return;
-=======
       const res = await apiFetch<{ user: typeof user }>('/api/admin/super-account/email', {
         method: 'POST',
         body: JSON.stringify({ email: trimmed }),
       });
       if (res.user) {
         setUser(res.user);
->>>>>>> 55d63e09b01ee486cf68d2e6287712fb2140e7ab
       }
       setEmailSuccess(
         `Your Super Admin login email has been updated to ${trimmed} in Supabase Auth. Your Super Admin role and 2FA remain linked to your account.`,
@@ -1047,18 +1026,9 @@ function SuperAdminAccountCard() {
 
     setSaving(true);
     try {
-<<<<<<< HEAD
-      if (!(await hasSupabaseAuthSession())) {
-        setError('Your Supabase sign-in session has expired. Sign out and sign in again before changing your password.');
-        return;
-      }
-      const { error: updateError } = await supabase.auth.updateUser({
-        password: newPassword,
-=======
       await apiFetch<{ ok: boolean }>('/api/admin/super-account/password', {
         method: 'POST',
         body: JSON.stringify({ newPassword }),
->>>>>>> 55d63e09b01ee486cf68d2e6287712fb2140e7ab
       });
       setNewPassword('');
       setConfirmPassword('');

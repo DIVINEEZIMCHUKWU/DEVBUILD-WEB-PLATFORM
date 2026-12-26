@@ -139,14 +139,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
-<<<<<<< HEAD
         // Supabase holds an auth lock while notifying listeners. Defer profile/API
         // hydration until after the callback returns so getSession and PostgREST
         // calls do not race the PKCE exchange or token refresh.
         if (hydrationTimer !== undefined) window.clearTimeout(hydrationTimer);
         hydrationTimer = window.setTimeout(() => {
           if (disposed) return;
-          void hydrateSupabaseSessionUser(session.user)
+          void hydrateSupabaseSessionUser(session.user, session.access_token)
             .then((sbUser) => {
               if (disposed) return;
               setUser(sbUser);
@@ -156,16 +155,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               if (!disposed) setLoading(false);
             });
         }, 0);
-=======
-        void hydrateSupabaseSessionUser(session.user, session.access_token)
-          .then((sbUser) => {
-            setUser(sbUser);
-            setLoading(false);
-          })
-          .catch(() => {
-            setLoading(false);
-          });
->>>>>>> 55d63e09b01ee486cf68d2e6287712fb2140e7ab
       }
     });
 
